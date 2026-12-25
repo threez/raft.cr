@@ -27,6 +27,10 @@ class Raft::Node
 
   # :nodoc:
   LOGGER = ::Log.for("raft.node")
+  # A leader keeps log entries for peers that lag behind by up to this many
+  # snapshot thresholds. Beyond that they get a snapshot, so that a dead peer
+  # does not make the log grow forever.
+  MAX_RETAINED_SNAPSHOTS = 10_u64
 
   # This node's unique identifier within the cluster.
   getter id : String
@@ -64,6 +68,7 @@ class Raft::Node
     @voters + @learners.reject(@id)
   end
 
+  @config : Config
   @voted_for : String?
   @leader_id : String?
   @snapshot_buffer : IO::Memory?
@@ -83,8 +88,9 @@ class Raft::Node
   # applied once a leader confirms that they are committed, so the state machine
   # can lag behind for a moment after a restart.
   def initialize(@id : String, peers : Array(String), @state_machine : StateMachine,
-                 @transport : Transport, @log : Raft::Log, @config : Config = Config.new,
+                 @transport : Transport, @log : Raft::Log, config : Config = Config.new,
                  learners : Array(String) = [] of String)
+    @config = config.dup # RTT tuning changes it
     @voters = peers
     @learners = learners
     @voter = !learners.includes?(@id)
@@ -169,6 +175,18 @@ class Raft::Node
   def snapshot : Nil
     # After a failure the state may not match `@last_applied`
     raise Error::Shutdown.new("Node has failed", cause: @error) if @error
+
+    if @running && Fiber.current != @loop_fiber
+      done = Channel(Nil).new
+      begin
+        @inbox.send(SnapshotRequest.new(done))
+        done.receive?
+      rescue Channel::ClosedError
+        # stopping, which includes a snapshot
+      end
+      raise Error::Shutdown.new("Node has failed", cause: @error) if @error
+      return
+    end
     take_snapshot(compact_to: @last_applied)
   end
 
@@ -181,7 +199,7 @@ class Raft::Node
     @log.save_snapshot(@last_applied, term, data, compact_to)
     @last_snapshot_index = @last_applied
     prune_memberships
-    @metrics.snapshots_installed += 1
+    @metrics.snapshots_taken += 1
     LOGGER.info { "Node #{@id} snapshot taken (index=#{@last_applied}, compacted to #{compact_to})" }
   end
 
@@ -221,10 +239,12 @@ class Raft::Node
   # Performs a linearizable read by confirming leadership via a quorum round,
   # then applying the read command directly to the state machine.
   #
-  # Raises the same errors as `#propose`.
+  # The command is not replicated, so it must not change the state.
+  #
+  # Raises the same errors as `#propose`, and those of the state machine.
   def read(command : Bytes, timeout : Time::Span? = nil) : Bytes
-    propose(Bytes.empty, timeout)
-    @state_machine.apply(command)
+    channel = Channel(ClientResponse).new(1)
+    submit(ClientRequest.new(Bytes.empty, channel, read: command), channel, timeout)
   end
 
   # Hands *request* to the event loop and waits for the answer.
@@ -408,6 +428,8 @@ class Raft::Node
       case msg
       when ClientRequest, MembershipRequest
         reject_unprocessed(msg.response_channel)
+      when SnapshotRequest
+        msg.done.close # `#shut_down` has just taken one
       end
     end
   end
@@ -438,9 +460,20 @@ class Raft::Node
       @role.leader? ? process_membership_changes : reject_pending_requests
     when TimerTick
       handle_timer(msg)
+    when SnapshotRequest
+      handle_snapshot_request(msg)
     when StopRequest
       @stopping = true
     end
+  end
+
+  private def handle_snapshot_request(request : SnapshotRequest) : Nil
+    take_snapshot(compact_to: @last_applied)
+  rescue ex
+    fail(ex)
+    @stopping = true
+  ensure
+    request.done.close
   end
 
   private def dispatch_rpc(from : String, msg : RPC::Message) : Nil
@@ -476,7 +509,6 @@ class Raft::Node
     @pre_vote_active = false
     become_follower unless @role.follower?
     persist_state
-    @metrics.term = @current_term
   end
 
   private def become_follower : Nil
@@ -492,6 +524,7 @@ class Raft::Node
   end
 
   private def persist_state : Nil
+    @metrics.term = @current_term
     @log.save_metadata(Raft::Log::Metadata.new(
       current_term: @current_term,
       voted_for: @voted_for,
@@ -499,6 +532,7 @@ class Raft::Node
   end
 
   private def apply_committed_entries : Nil
+    @metrics.commit_index = @commit_index
     return if @last_applied >= @commit_index
 
     @apply_buf_indices.clear
@@ -528,7 +562,9 @@ class Raft::Node
     if threshold > 0 && (@last_applied - @last_snapshot_index) >= threshold.to_u64
       compact_to = @last_applied
       if @role.leader? && !@match_index.empty?
-        compact_to = Math.min(compact_to, @match_index.values.min)
+        limit = threshold.to_u64 * MAX_RETAINED_SNAPSHOTS
+        oldest = @last_applied > limit ? @last_applied - limit : 0_u64
+        compact_to = @match_index.values.min.clamp(oldest, @last_applied)
       end
       take_snapshot(compact_to)
     end

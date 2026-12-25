@@ -75,6 +75,7 @@ describe "Raft Integration" do
     new_leader = nil
     wait_until { (new_leader = non_partitioned.find(&.role.leader?)) != nil }
     new_leader.should_not be_nil
+    wait_until { !leader.role.leader? }.should be_true
 
     cluster.stop
   end

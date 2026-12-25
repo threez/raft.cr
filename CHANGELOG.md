@@ -30,16 +30,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `Transport#send` must not block in custom transports. They can implement the new
   `Transport#deliver` for snapshots.
 - `Node#peers` never contains the node itself.
+- `Config` is a class, and each node works on its own copy.
+- RTT tuning no longer goes below the configured timeouts.
+- The command given to `Node#read` runs on the event loop. If the state machine
+  raises, `read` raises the same exception.
+- The leader keeps log entries for a peer that lags behind only up to ten times
+  `snapshot_threshold`. After that the peer gets a snapshot.
+- `Metrics#snapshots_installed` no longer counts the node's own snapshots; see
+  the new `snapshots_taken`.
+- `Transport::TCP` copies `peer_addresses`. Use `set_peer_address` for changes.
 
 ### Added
 
 - Optional `timeout` for `propose`, `read` and the membership changes.
 - `Node#running?` and `Node#error`.
+- `Transport::TCP#set_peer_address`.
+- `Metrics#snapshots_taken`.
 - Limits for frames and commands (`Node::MAX_COMMAND_SIZE`), and batches end after
   1 MiB of commands.
 
 ### Fixed
 
+- A slow `fsync` blocked the whole process, which stopped heartbeats and caused
+  elections. `Log::File` now writes on a thread of its own (Crystal 1.22 or newer).
+- A pre-vote response that arrived after winning the election made the leader
+  start another one.
+- RTT tuning had no effect on the leader, and ignored membership changes.
+- `Metrics` did not keep `term`, `commit_index` and `role` up to date.
 - TCP peers were identified by IP address. Clusters with host names, or with more
   than three nodes on one host, did not work.
 - An exception in the event loop left a node that looked alive but hung.

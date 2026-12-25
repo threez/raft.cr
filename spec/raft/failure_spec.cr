@@ -2,9 +2,11 @@ require "../spec_helper"
 
 private class FragileMachine < TestStateMachine
   property? broken = false
+  property? raise_on_read = false
 
   def apply(command : Bytes) : Bytes
     raise "broken" if broken?
+    raise "bad read" if raise_on_read? && !command.empty?
     super
   end
 end
@@ -127,6 +129,37 @@ describe "Raft failure handling" do
     isolate(cluster, leader)
     expect_raises(Raft::Error::Timeout) { leader.propose("x".to_slice, 50.milliseconds) }
     cluster.stop
+  end
+
+  it "reports an exception in a read without failing the node" do
+    machine = FragileMachine.new
+    node = solo(machine)
+    node.propose("x".to_slice)
+    node.read("r".to_slice).should eq("r".to_slice)
+    machine.raise_on_read = true
+    expect_raises(Exception, "bad read") { node.read("bad".to_slice) }
+    node.running?.should be_true
+    node.stop
+  end
+
+  it "does not keep the log forever for a dead peer" do
+    log = Raft::Log::InMemory.new
+    logs = {"a" => log, "b" => Raft::Log::InMemory.new}
+    nodes = logs.map do |id, node_log|
+      Raft::Node.new(id: id, peers: %w[a b dead] - [id], state_machine: TestStateMachine.new,
+        transport: Raft::Transport::InMemory.new(id), log: node_log,
+        config: Raft::Config.new(election_timeout_min: 60, election_timeout_max: 120, heartbeat_interval: 20, snapshot_threshold: 2))
+    end
+    nodes.each(&.start)
+    wait_until { nodes.any?(&.role.leader?) }.should be_true
+    leader = nodes.find!(&.role.leader?)
+    40.times { |i| leader.propose("p#{i}".to_slice) }
+    leader_log = logs[leader.id]
+    leader_log.first_index.should be > 10
+    (leader_log.last_index - leader_log.first_index).should be >= 15
+    leader.metrics.snapshots_taken.should be > 5
+    leader.metrics.snapshots_installed.should eq(0)
+    nodes.each(&.stop)
   end
 
   it "rejects commands that are too large" do

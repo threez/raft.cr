@@ -210,6 +210,53 @@ describe "Raft elections" do
     node.stop
   end
 
+  it "remembers its vote after a crash" do
+    log = Raft::Log::InMemory.new
+    request = RPC::RequestVote.new(term: 5_u64, candidate_id: "p", last_log_index: 0_u64, last_log_term: 0_u64)
+    peer = FakePeer.new("p")
+    node = member("a", ["p", "q"], log: log).node
+    node.start
+    peer.send("a", request)
+    peer.receive(RPC::RequestVoteResponse).not_nil!.vote_granted?.should be_true
+    # What a crash right after the answer would leave behind
+    meta = log.load_metadata
+    node.stop
+    meta.current_term.should eq(5)
+    meta.voted_for.should eq("p")
+  end
+
+  it "saves the vote for itself before asking for others" do
+    log = Raft::Log::InMemory.new
+    peer = FakePeer.new("p")
+    node = member("a", ["p"], log: log).node
+    node.start
+    peer.receive(RPC::PreVote)
+    peer.send("a", RPC::PreVoteResponse.new(term: 0_u64, vote_granted: true))
+    request = peer.receive(RPC::RequestVote).not_nil!
+    meta = log.load_metadata
+    node.stop
+    meta.current_term.should eq(request.term)
+    meta.voted_for.should eq("a")
+  end
+
+  it "ignores pre-votes that arrive after winning the election" do
+    peer = FakePeer.new("p")
+    node = member("a", ["p"]).node
+    node.start
+    peer.receive(RPC::PreVote)
+    peer.send("a", RPC::PreVoteResponse.new(term: 0_u64, vote_granted: true))
+    term = peer.receive(RPC::RequestVote).not_nil!.term
+    # The vote takes so long that the candidate starts another round
+    peer.receive(RPC::PreVote).should_not be_nil
+    peer.send("a", RPC::RequestVoteResponse.new(term: term, vote_granted: true))
+    peer.send("a", RPC::PreVoteResponse.new(term: term, vote_granted: true))
+    peer.receive(RPC::AppendEntries).should_not be_nil
+    sleep 20.milliseconds
+    node.role.leader?.should be_true
+    node.metrics.elections_started.should eq(1)
+    node.stop
+  end
+
   it "learns a newer term from a refused pre-vote" do
     peer = FakePeer.new("p")
     node = member("a", ["p"]).node

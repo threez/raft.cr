@@ -13,7 +13,10 @@ class Raft::Transport::InMemory < Raft::Transport
   def initialize(@node_id : String)
   end
 
+  @inbox : Channel(RPC::Envelope)?
+
   def start(inbox : Channel(RPC::Envelope)) : Nil
+    @inbox = inbox
     @@registry[@node_id] = inbox
   end
 
@@ -32,7 +35,8 @@ class Raft::Transport::InMemory < Raft::Transport
   end
 
   def stop : Nil
-    @@registry.delete(@node_id)
+    # A restarted node may have registered under the same ID already
+    @@registry.delete(@node_id) if @@registry[@node_id]?.same?(@inbox)
   end
 
   # Clears all registrations and partitions. Call in `before_each` blocks.
@@ -50,6 +54,11 @@ class Raft::Transport::InMemory < Raft::Transport
   def self.heal(a : String, b : String) : Nil
     @@partitions.delete({a, b})
     @@partitions.delete({b, a})
+  end
+
+  # Removes all partitions.
+  def self.heal_all : Nil
+    @@partitions.clear
   end
 
   private def channel_to(peer_id : String) : Channel(RPC::Envelope)?

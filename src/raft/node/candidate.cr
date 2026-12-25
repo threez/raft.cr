@@ -40,6 +40,7 @@ module Raft::Node::Candidate
   private def start_election : Nil
     @pre_vote_active = false
     @role = Role::Candidate
+    @metrics.role = "candidate"
     @current_term += 1
     @voted_for = @id
     @leader_id = nil

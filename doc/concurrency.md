@@ -188,5 +188,5 @@ as the commit index advances in `apply_committed_entries`.
 | `max_inflight_rpcs` | 2 | Pipeline depth per replicator. Increase to 4–8 on high-RTT networks to overlap more network round-trips. |
 | `max_entries_per_rpc` | 100 | Max log entries per `AppendEntries` RPC. Increase for larger batches or high-throughput write workloads. |
 | `heartbeat_interval` | 50 ms | Sets the replication floor latency and the leader authority timeout. Lower values reduce commit latency but increase steady-state traffic. |
-| `election_timeout_min`, `election_timeout_max` | 150 ms, 300 ms | Must be well above the slowest `fsync` of the disk, because it blocks the event loop. Otherwise a stall triggers an election. |
+| `election_timeout_min`, `election_timeout_max` | 150 ms, 300 ms | Must be well above the network round-trip time. With `Log::File` a slow `fsync` does not stop heartbeats, as it runs on its own thread, but it delays votes and commits. If a majority cannot write for twice the maximum, the leader steps down. This needs Crystal 1.22 or newer, or `-Dexecution_context`; otherwise the timeouts must also be well above the slowest `fsync`. |
 | `snapshot_threshold` | 1000 | Log entries between auto-snapshots. Lower values reduce replay time on restart; higher values reduce compaction overhead during normal operation. |

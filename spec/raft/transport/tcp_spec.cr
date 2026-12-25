@@ -118,6 +118,21 @@ describe Raft::Transport::TCP do
     server.stop
   end
 
+  it "accepts new peer addresses at runtime" do
+    server = tcp("srv")
+    received = inbox
+    server.start(received)
+    client = tcp("x", {"srv" => {"127.0.0.1", 1}})
+    client.start(inbox)
+    client.send("srv", Raft::RPC::Ping.new(1_u64)) # fails and backs off
+    sleep 20.milliseconds
+    client.set_peer_address("srv", "127.0.0.1", server.actual_port)
+    client.send("srv", Raft::RPC::Ping.new(2_u64))
+    receive(received).should_not be_nil
+    client.stop
+    server.stop
+  end
+
   it "does not talk to a node with another ID" do
     server = tcp("srv")
     received = inbox

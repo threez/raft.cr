@@ -8,9 +8,12 @@
 # All nodes respond to `Ping` with `Pong` regardless of role.
 #
 # Tuning formula (from etcd):
-# - Heartbeat interval = ~1.5x median RTT (clamped to 10ms–5000ms)
+# - Heartbeat interval = ~1.5x median RTT (at most 5000ms)
 # - Election timeout min = 10x median RTT
 # - Election timeout max = 20x median RTT
+#
+# The configured timeouts are lower limits. A fast network does not make the
+# disk or the scheduler any faster.
 #
 # Enable via `Config#rtt_tuning = true`.
 class Raft::RTTMonitor
@@ -18,8 +21,6 @@ class Raft::RTTMonitor
   LOGGER = ::Log.for("raft.rtt")
   # :nodoc:
   WINDOW_SIZE = 10
-  # :nodoc:
-  MIN_HEARTBEAT = 10
   # :nodoc:
   MAX_HEARTBEAT = 5000
   # :nodoc:
@@ -35,13 +36,22 @@ class Raft::RTTMonitor
     @peer_rtts = Hash(String, PeerRTT).new
     @running = false
     @peers = [] of String
+    @min_heartbeat = @config.heartbeat_interval.as(Int32)
+    @min_election_min = @config.election_timeout_min.as(Int32)
+    @min_election_max = @config.election_timeout_max.as(Int32)
+  end
+
+  # Changes the peers to measure. Forgets the samples of the others.
+  def peers=(peers : Array(String)) : Nil
+    @peers = peers
+    @peer_rtts.select!(peers)
+    peers.each { |peer_id| @peer_rtts[peer_id] ||= PeerRTT.new }
   end
 
   # Starts the background measurement fiber.
   def start(peers : Array(String)) : Nil
     @running = true
-    @peers = peers
-    peers.each { |peer_id| @peer_rtts[peer_id] = PeerRTT.new }
+    self.peers = peers
     spawn(name: "rtt-monitor-#{@node_id}") { run }
   end
 
@@ -85,7 +95,8 @@ class Raft::RTTMonitor
       # Only the leader probes and distributes config
       next unless @is_leader.call
 
-      # Send ping to each peer
+      # Send ping to each peer. Lost pongs from the last round do not matter.
+      @pending.clear
       @peers.each do |peer_id|
         @sequence += 1
         @pending[@sequence] = {peer_id, Time.instant}
@@ -113,16 +124,13 @@ class Raft::RTTMonitor
     all_samples.sort!
     median_rtt = all_samples[all_samples.size // 2]
 
-    heartbeat = (median_rtt * 1.5).clamp(MIN_HEARTBEAT, MAX_HEARTBEAT).to_i
-    # Election timeout must be at least 10x heartbeat (etcd recommendation)
-    # with a 150ms floor to tolerate GC pauses and scheduling jitter
-    election_min = Math.max(heartbeat * 10, 150).clamp(150, MAX_ELECTION_TIMEOUT).to_i
-    election_max = Math.max(heartbeat * 20, 300).clamp(election_min, MAX_ELECTION_TIMEOUT).to_i
+    heartbeat = tuned(median_rtt * 1.5, @min_heartbeat, MAX_HEARTBEAT)
+    election_min = tuned(median_rtt * 10, @min_election_min, MAX_ELECTION_TIMEOUT)
+    election_max = tuned(median_rtt * 20, @min_election_max, MAX_ELECTION_TIMEOUT)
 
     if heartbeat != @config.heartbeat_interval ||
        election_min != @config.election_timeout_min ||
        election_max != @config.election_timeout_max
-      # Apply locally
       @config.heartbeat_interval = heartbeat
       @config.election_timeout_min = election_min
       @config.election_timeout_max = election_max
@@ -130,14 +138,20 @@ class Raft::RTTMonitor
         "Tuned timeouts: median_rtt=#{median_rtt.round(1)}ms " \
         "heartbeat=#{heartbeat}ms election=#{election_min}-#{election_max}ms"
       end
-
-      # Distribute to all peers
-      update = RPC::ConfigUpdate.new(
-        heartbeat_interval: heartbeat,
-        election_timeout_min: election_min,
-        election_timeout_max: election_max,
-      )
-      @peers.each { |peer_id| @transport.send(peer_id, update) }
     end
+
+    # Distribute the values even if they are unchanged, as peers may have missed
+    # them or joined since
+    update = RPC::ConfigUpdate.new(
+      heartbeat_interval: heartbeat,
+      election_timeout_min: election_min,
+      election_timeout_max: election_max,
+    )
+    @peers.each { |peer_id| @transport.send(peer_id, update) }
+  end
+
+  private def tuned(value : Float64, configured : Int32, limit : Int32) : Int32
+    # A configured value above the limit wins
+    Math.max(Math.min(value, limit.to_f).to_i, configured)
   end
 end

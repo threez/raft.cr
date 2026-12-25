@@ -32,6 +32,9 @@ describe Raft::Metrics do
 
     leader.propose("test".to_slice)
     leader.metrics.proposals_committed.should be > 0_u64
+    leader.metrics.term.should be > 0
+    wait_until { cluster.nodes.all?(&.metrics.commit_index.==(leader.metrics.commit_index)) }.should be_true
+    cluster.nodes.map(&.metrics.term).uniq!.size.should eq(1)
 
     cluster.stop
   end

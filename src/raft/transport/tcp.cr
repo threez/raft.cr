@@ -65,13 +65,27 @@ class Raft::Transport::TCP < Raft::Transport
   # - *peer_addresses* — map of peer ID → `{host, port}` for outbound connections
   # - *cookie* — pre-shared key for HMAC-SHA256 mutual authentication; must match all peers
   def initialize(@bind_address : String, @port : Int32,
-                 @peer_addresses : Hash(String, {String, Int32}),
+                 peer_addresses : Hash(String, {String, Int32}),
                  @cookie : String)
+    @peer_addresses = peer_addresses.dup.as(Hash(String, {String, Int32}))
     @peers = Hash(String, Peer).new
     @inbound = Set(TCPSocket).new
     @mutex = Mutex.new
     @server = nil.as(TCPServer?)
     @running = false
+  end
+
+  # Sets the address of a peer, which may be new or have moved. Call this on all
+  # nodes before adding the peer with `Node#add_peer` or `Node#add_learner`.
+  def set_peer_address(peer_id : String, host : String, port : Int32) : Nil
+    @mutex.synchronize do
+      return if @peer_addresses[peer_id]? == {host, port}
+      @peer_addresses[peer_id] = {host, port}
+      if peer = @peers[peer_id]?
+        peer.disconnect
+        peer.reset_backoff
+      end
+    end
   end
 
   # Returns the actual port the server is listening on.
@@ -186,7 +200,7 @@ class Raft::Transport::TCP < Raft::Transport
 
   private def connect(peer : Peer) : TCPSocket?
     return if peer.backing_off?
-    host, port = @peer_addresses[peer.id]
+    host, port = @mutex.synchronize { @peer_addresses[peer.id] }
     socket = TCPSocket.new(host, port, connect_timeout: CONNECT_TIMEOUT)
     socket.tcp_nodelay = true
     socket.keepalive = true

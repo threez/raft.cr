@@ -1,4 +1,5 @@
 require "digest/crc32"
+require "./disk_worker"
 
 # On-disk log storage backend with crash recovery.
 #
@@ -21,6 +22,9 @@ require "digest/crc32"
 # external restore path exists (replicated block storage, periodic backups, or
 # a peer that always holds the full log).
 #
+# With `fsync`, disk operations run on a separate thread. Only the calling fiber
+# waits for them, see `DiskWorker`.
+#
 # ```
 # log = Raft::Log::File.new("/var/lib/raft/node-1")               # fsync on (default)
 # log = Raft::Log::File.new("/var/lib/raft/node-1", fsync: false) # page-cache only
@@ -31,18 +35,21 @@ class Raft::Log::File < Raft::Log
   # See the class-level documentation for the file format and the *fsync* trade-off.
   def initialize(data_dir : String, fsync : Bool = true)
     Dir.mkdir_p(data_dir)
-    @log_store = LogStore.new(::File.join(data_dir, "log.bin"), data_dir, fsync)
-    @meta_store = MetaStore.new(::File.join(data_dir, "metadata.bin"), data_dir, fsync)
-    @snap_store = SnapStore.new(::File.join(data_dir, "snapshot.bin"), data_dir, fsync)
+    @worker = DiskWorker.new
+    # Writers wait for the disk, so another fiber could get in between
+    @write_lock = Mutex.new(:reentrant)
+    @log_store = LogStore.new(::File.join(data_dir, "log.bin"), data_dir, fsync, @worker)
+    @meta_store = MetaStore.new(::File.join(data_dir, "metadata.bin"), data_dir, fsync, @worker)
+    @snap_store = SnapStore.new(::File.join(data_dir, "snapshot.bin"), data_dir, fsync, @worker)
     @log_store.open(@snap_store.load_header)
   end
 
   def append(entry : Entry) : Nil
-    @log_store.append(entry)
+    @write_lock.synchronize { @log_store.append(entry) }
   end
 
   def append(entries : Array(Entry)) : Nil
-    @log_store.append(entries)
+    @write_lock.synchronize { @log_store.append(entries) }
   end
 
   def get(index : UInt64) : Entry?
@@ -66,7 +73,7 @@ class Raft::Log::File < Raft::Log
   end
 
   def truncate_from(index : UInt64) : Nil
-    @log_store.truncate_from(index)
+    @write_lock.synchronize { @log_store.truncate_from(index) }
   end
 
   def slice(from : UInt64, to : UInt64) : Array(Entry)
@@ -78,7 +85,7 @@ class Raft::Log::File < Raft::Log
   end
 
   def save_metadata(meta : Metadata) : Nil
-    @meta_store.save(meta)
+    @write_lock.synchronize { @meta_store.save(meta) }
   end
 
   def load_metadata : Metadata
@@ -87,9 +94,11 @@ class Raft::Log::File < Raft::Log
 
   def save_snapshot(last_index : UInt64, last_term : UInt64, data : Bytes,
                     compact_to : UInt64 = last_index) : Nil
-    return if last_index < @log_store.first_index - 1
-    @snap_store.save(last_index, last_term, data)
-    @log_store.snapshot_saved(last_index, last_term, compact_to)
+    @write_lock.synchronize do
+      return if last_index < @log_store.first_index - 1
+      @snap_store.save(last_index, last_term, data)
+      @log_store.snapshot_saved(last_index, last_term, compact_to)
+    end
   end
 
   def load_snapshot : {UInt64, UInt64, Bytes}?
@@ -97,7 +106,10 @@ class Raft::Log::File < Raft::Log
   end
 
   def close : Nil
-    @log_store.close
+    @write_lock.synchronize do
+      @log_store.close
+      @worker.close
+    end
   end
 
   # --- Internal: Log entry storage ---
@@ -121,14 +133,15 @@ class Raft::Log::File < Raft::Log
     @writer : ::File
     @reader : ::File
 
-    def initialize(@path : String, @data_dir : String, @fsync : Bool)
+    def initialize(@path : String, @data_dir : String, @fsync : Bool, @worker : DiskWorker)
       # `@slots[i]` always describes the entry with index `@base_index + 1 + i`.
       @slots = Array(Slot).new
       @base_index = 0_u64
       @base_term = 0_u64
       @header_buf = Bytes.new(RECORD_HEADER_SIZE)
-      # The event loop and the replicators share the file handles.
-      @lock = Mutex.new(:reentrant)
+      # Readers share `@reader`. The caller makes sure that there is one writer
+      # at a time. This lock is never held while waiting for the disk.
+      @lock = Mutex.new
       ::File.touch(@path) unless ::File.exists?(@path)
       @writer = ::File.open(@path, "r+b")
       @reader = ::File.open(@path, "rb")
@@ -162,25 +175,32 @@ class Raft::Log::File < Raft::Log
       append([entry])
     end
 
+    # The entries become visible to other fibers when they are durable.
     def append(entries : Array(Entry)) : Nil
-      @lock.synchronize do
-        dirty = false
-        entries.each do |entry|
-          next if entry.index <= @base_index # already compacted, hence committed
-          if slot = slot_at(entry.index)
-            next if slot.term == entry.term
-            truncate_from(entry.index)
-          end
-          unless entry.index == last_index + 1
-            raise Error::LogCorrupted.new("Cannot append entry #{entry.index} after #{last_index}")
-          end
-          offset = @writer.pos.to_i64
-          write_record(@writer, entry)
-          @slots << Slot.new(offset, entry.term)
-          dirty = true
+      added = Array(Entry).new(entries.size)
+      entries.each do |entry|
+        next if entry.index <= @base_index # already compacted, hence committed
+        if slot = slot_at(entry.index)
+          next if slot.term == entry.term
+          truncate_from(entry.index)
         end
-        sync(@writer) if dirty
+        expected = last_index + added.size + 1
+        unless entry.index == expected
+          raise Error::LogCorrupted.new("Cannot append entry #{entry.index} after #{expected - 1}")
+        end
+        added << entry
       end
+      return if added.empty?
+
+      slots = Array(Slot).new(added.size)
+      run_on_disk do
+        added.each do |entry|
+          slots << Slot.new(@writer.pos.to_i64, entry.term)
+          write_record(@writer, entry)
+        end
+        sync(@writer)
+      end
+      @lock.synchronize { @slots.concat(slots) }
     end
 
     def get(index : UInt64) : Entry?
@@ -209,27 +229,25 @@ class Raft::Log::File < Raft::Log
     end
 
     def truncate_from(index : UInt64) : Nil
-      @lock.synchronize do
-        index = Math.max(index, first_index)
-        slot = slot_at(index)
-        return unless slot
+      index = Math.max(index, first_index)
+      slot = slot_at(index)
+      return unless slot
+      @lock.synchronize { @slots.truncate(0, (index - first_index).to_i) }
+      run_on_disk do
         @writer.flush
         @writer.truncate(slot.offset)
         sync(@writer)
         @writer.seek(slot.offset)
-        @slots.truncate(0, (index - first_index).to_i)
       end
     end
 
     # Compacts the log after a snapshot of *index* has been saved.
     def snapshot_saved(index : UInt64, term : UInt64, compact_to : UInt64) : Nil
-      @lock.synchronize do
-        if term_at(index) == term
-          compact(Math.min(compact_to, index))
-        else
-          # The log ends before the snapshot or diverges from it
-          rewrite(index, term, [] of Entry)
-        end
+      if term_at(index) == term
+        compact(Math.min(compact_to, index))
+      else
+        # The log ends before the snapshot or diverges from it
+        rewrite(index, term, [] of Entry)
       end
     end
 
@@ -238,9 +256,8 @@ class Raft::Log::File < Raft::Log
       @writer.close
     end
 
-    # Rewrites the file synchronously. Regular file I/O blocks the thread no
-    # matter which fiber does it, so deferring this to another fiber would not
-    # help, but would let appends slip in between.
+    # The caller waits until the file is rewritten, so no append can slip in
+    # between.
     private def compact(up_to : UInt64) : Nil
       return if up_to <= @base_index
       base_term = term_at(up_to) || raise Error::LogCorrupted.new("No entry #{up_to} to compact to")
@@ -256,27 +273,36 @@ class Raft::Log::File < Raft::Log
     private def rewrite(base_index : UInt64, base_term : UInt64, entries : Array(Entry)) : Nil
       tmp_path = @path + ".compact"
       slots = Array(Slot).new(entries.size)
-      ::File.open(tmp_path, "wb") do |file|
-        file.write(MAGIC)
-        file.write_bytes(base_index, FORMAT)
-        file.write_bytes(base_term, FORMAT)
-        entries.each do |entry|
-          slots << Slot.new(file.pos.to_i64, entry.term)
-          write_record(file, entry)
+      files = [] of ::File
+      run_on_disk do
+        ::File.open(tmp_path, "wb") do |file|
+          file.write(MAGIC)
+          file.write_bytes(base_index, FORMAT)
+          file.write_bytes(base_term, FORMAT)
+          entries.each do |entry|
+            slots << Slot.new(file.pos.to_i64, entry.term)
+            write_record(file, entry)
+          end
+          sync(file)
         end
-        sync(file)
+        ::File.rename(tmp_path, @path)
+        fsync_dir if @fsync
+        files << ::File.open(@path, "r+b") << ::File.open(@path, "rb")
+        files.first.seek(0, IO::Seek::End)
       end
-      ::File.rename(tmp_path, @path)
-      fsync_dir if @fsync
 
-      @writer.close
-      @reader.close
-      @writer = ::File.open(@path, "r+b")
-      @reader = ::File.open(@path, "rb")
-      @writer.seek(0, IO::Seek::End)
-      @base_index = base_index
-      @base_term = base_term
-      @slots = slots
+      @lock.synchronize do
+        @writer.close
+        @reader.close
+        @writer, @reader = files
+        @base_index = base_index
+        @base_term = base_term
+        @slots = slots
+      end
+    end
+
+    private def run_on_disk(&block : -> Nil) : Nil
+      @fsync ? @worker.run(&block) : block.call
     end
 
     private def write_record(io : IO, entry : Entry) : Nil
@@ -430,10 +456,14 @@ class Raft::Log::File < Raft::Log
   private class MetaStore
     FORMAT = IO::ByteFormat::BigEndian
 
-    def initialize(@path : String, @data_dir : String, @fsync : Bool)
+    def initialize(@path : String, @data_dir : String, @fsync : Bool, @worker : DiskWorker)
     end
 
     def save(meta : Metadata) : Nil
+      @fsync ? @worker.run { write(meta) } : write(meta)
+    end
+
+    private def write(meta : Metadata) : Nil
       Dir.mkdir_p(@data_dir) unless Dir.exists?(@data_dir)
       tmp_path = @path + ".tmp"
       ::File.open(tmp_path, "wb") do |file|
@@ -480,10 +510,14 @@ class Raft::Log::File < Raft::Log
   private class SnapStore
     FORMAT = IO::ByteFormat::BigEndian
 
-    def initialize(@path : String, @data_dir : String, @fsync : Bool)
+    def initialize(@path : String, @data_dir : String, @fsync : Bool, @worker : DiskWorker)
     end
 
     def save(last_index : UInt64, last_term : UInt64, data : Bytes) : Nil
+      @fsync ? @worker.run { write(last_index, last_term, data) } : write(last_index, last_term, data)
+    end
+
+    private def write(last_index : UInt64, last_term : UInt64, data : Bytes) : Nil
       tmp_path = @path + ".tmp"
       ::File.open(tmp_path, "wb") do |file|
         file.write_bytes(last_index, FORMAT)

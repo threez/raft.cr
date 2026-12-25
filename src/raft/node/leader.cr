@@ -3,6 +3,8 @@ module Raft::Node::Leader
   private def become_leader_role : Nil
     @role = Role::Leader
     @leader_id = @id
+    # A round can be open if the votes took longer than the election timeout
+    @pre_vote_active = false
     cancel_election_timer
 
     @next_index = Hash(String, UInt64).new
@@ -51,7 +53,7 @@ module Raft::Node::Leader
 
     @log.append(entries)
     entries.each_with_index do |entry, i|
-      @pending_requests << PendingRequest.new(entry.index, reqs[i].response_channel)
+      @pending_requests << PendingRequest.new(entry.index, reqs[i].response_channel, reqs[i].read)
     end
     advance_commit_index
     notify_replicators
@@ -105,7 +107,6 @@ module Raft::Node::Leader
 
     if new_commit > @commit_index && @log.term_at(new_commit) == @current_term
       @commit_index = new_commit
-      @metrics.commit_index = @commit_index
       apply_committed_entries
       process_membership_changes
     end
@@ -125,11 +126,21 @@ module Raft::Node::Leader
       @pending_requests.shift
       if req.index == index
         @metrics.proposals_committed += 1
-        req.channel.send(ClientResponse.new(success: true, data: result))
+        req.channel.send(committed_response(req, result))
       else
         req.channel.send(ClientResponse.new(success: false, data: Bytes.empty, leader_hint: @leader_id))
       end
     end
+  end
+
+  # An exception from a read is the caller's problem, as it leaves the state alone.
+  private def committed_response(req : PendingRequest, result : Bytes) : ClientResponse
+    if read = req.read
+      result = @state_machine.apply(read)
+    end
+    ClientResponse.new(success: true, data: result)
+  rescue ex
+    ClientResponse.new(success: false, data: Bytes.empty, error: ex)
   end
 
   # Steps down if a majority has been silent for two election timeouts, so that

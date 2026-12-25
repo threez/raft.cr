@@ -102,6 +102,9 @@ A learner is a non-voting member that receives log replication but does not part
 # On the leader: add a learner
 node.add_learner("new-node")
 
+# With `Transport::TCP`, first call this on all nodes:
+# transport.set_peer_address("new-node", "10.0.0.4", 7000)
+#
 # The learner receives all log entries and snapshots via replication.
 # Once it has caught up, promote it to a full voting member:
 node.promote_learner("new-node")
@@ -127,9 +130,12 @@ config = Raft::Config.new(
 ```
 
 Tuning formula:
-- Heartbeat interval = 1.5x median RTT (clamped to 10ms–5000ms)
+- Heartbeat interval = 1.5x median RTT (at most 5000ms)
 - Election timeout min = 10x median RTT
 - Election timeout max = 20x median RTT
+
+The configured timeouts are lower limits, since a fast network does not make the
+disk any faster.
 
 ### Active-Passive Mode
 

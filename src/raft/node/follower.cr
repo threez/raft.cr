@@ -134,6 +134,7 @@ module Raft::Node::Follower
     @last_applied = index
     @last_snapshot_index = index
     @commit_index = index if index > @commit_index
+    @metrics.commit_index = @commit_index
     @metrics.snapshots_installed += 1
     LOGGER.info { "Node #{@id} installed snapshot (index=#{index})" }
   end

@@ -19,6 +19,9 @@ module Raft
     # Number of snapshots installed from a leader.
     property snapshots_installed : UInt64 = 0_u64
 
+    # Number of snapshots this node has taken of its own state.
+    property snapshots_taken : UInt64 = 0_u64
+
     # Number of times a client-request batch was processed by the leader.
     # Each batch may contain one or more proposals. For concurrent workloads,
     # this should be less than `proposals_committed` when batching is active.
@@ -41,6 +44,7 @@ module Raft
         "proposals_committed" => @proposals_committed,
         "entries_applied"     => @entries_applied,
         "snapshots_installed" => @snapshots_installed,
+        "snapshots_taken"     => @snapshots_taken,
         "batches_processed"   => @batches_processed,
         "term"                => @term,
         "commit_index"        => @commit_index,

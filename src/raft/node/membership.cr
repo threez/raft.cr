@@ -63,6 +63,7 @@ module Raft::Node::Membership
     @voters = state.voters.reject(@id)
     @learners = state.learners
     LOGGER.info { "Node #{@id} membership: voters=#{state.voters} learners=#{state.learners}" }
+    @rtt_monitor.try(&.peers=(peers))
     update_replicators if @role.leader?
   end
 
