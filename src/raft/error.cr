@@ -23,6 +23,10 @@ module Raft
   # is interrupted by the shutdown. In the latter case its outcome is unknown.
   class Error::Shutdown < Error; end
 
+  # Raised by `Node#request` when the handler on the leader raised. The message is
+  # that of the exception.
+  class Error::RequestFailed < Error; end
+
   # Raised when a command is larger than `Node::MAX_COMMAND_SIZE`.
   class Error::CommandTooLarge < Error; end
 

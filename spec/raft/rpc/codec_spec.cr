@@ -233,6 +233,17 @@ describe Raft::RPC::Codec do
     bytes.size.should be > 0
   end
 
+  it "roundtrips Request and Response" do
+    request = Raft::RPC::Codec.decode(IO::Memory.new(Raft::RPC::Codec.encode(Raft::RPC::Request.new(7_u64, Bytes[1, 2])))).as(Raft::RPC::Request)
+    {request.id, request.data}.should eq({7_u64, Bytes[1, 2]})
+
+    Raft::RPC::Response::Status.each do |status|
+      frame = Raft::RPC::Codec.encode(Raft::RPC::Response.new(UInt64::MAX, status, Bytes[3]))
+      response = Raft::RPC::Codec.decode(IO::Memory.new(frame)).as(Raft::RPC::Response)
+      {response.id, response.status, response.data}.should eq({UInt64::MAX, status, Bytes[3]})
+    end
+  end
+
   it "rejects malformed frames" do
     valid = Raft::RPC::Codec.encode(Raft::RPC::RequestVoteResponse.new(term: 1_u64, vote_granted: true))
     entries = IO::Memory.new
@@ -245,6 +256,7 @@ describe Raft::RPC::Codec do
       Bytes[2, 0, 0, 0, 1, 0],               # payload too short for the type
       Bytes[2, 0, 0, 0, 10] + Bytes.new(10), # payload too long for the type
       Bytes[2, 0xff, 0xff, 0xff, 0xff],      # over the limit
+      Raft::RPC::Codec.encode(Raft::RPC::Response.new(1_u64, Raft::RPC::Response::Status.new(9_u8), Bytes.empty)),
       entries.to_slice,
     ].each do |frame|
       expect_raises(Raft::Error) { Raft::RPC::Codec.decode(IO::Memory.new(frame)) }

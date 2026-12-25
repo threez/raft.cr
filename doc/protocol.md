@@ -34,6 +34,11 @@ byte order (big-endian):
 | 0x06 | InstallSnapshotResponse|
 | 0x07 | PreVote                |
 | 0x08 | PreVoteResponse        |
+| 0x09 | Ping                   |
+| 0x0A | Pong                   |
+| 0x0B | ConfigUpdate           |
+| 0x0C | Request (since 0.5.0)  |
+| 0x0D | Response (since 0.5.0) |
 | 0xFF | Error                  |
 
 See `Raft::RPC` source for full struct definitions and `Raft::RPC::Codec` for

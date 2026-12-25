@@ -19,6 +19,8 @@ module Raft::RPC
     Ping                    = 0x09
     Pong                    = 0x0A
     ConfigUpdate            = 0x0B
+    Request                 = 0x0C
+    Response                = 0x0D
     Error                   = 0xFF
   end
 
@@ -259,8 +261,49 @@ module Raft::RPC
     end
   end
 
+  # Application data for the leader, see `Node#request`.
+  struct Request
+    # Chosen by the sender to match the `Response`.
+    getter id : UInt64
+    # The data passed to `Node#request`.
+    getter data : Bytes
+
+    def initialize(@id : UInt64, @data : Bytes)
+    end
+
+    def type : Type
+      Type::Request
+    end
+  end
+
+  # Answer to a `Request`.
+  struct Response
+    # The outcome of a `Request`.
+    enum Status : UInt8
+      # The data is the answer of the handler.
+      Ok = 0
+      # The receiver is not the leader. The data is the ID of the leader, or empty.
+      NotLeader = 1
+      # The handler raised. The data is the error message.
+      Failed = 2
+    end
+
+    # Echoed ID from the `Request`.
+    getter id : UInt64
+    getter status : Status
+    # Depends on the `status`.
+    getter data : Bytes
+
+    def initialize(@id : UInt64, @status : Status, @data : Bytes)
+    end
+
+    def type : Type
+      Type::Response
+    end
+  end
+
   # Union of all RPC message types (including handshake and error frames).
-  alias Message = RequestVote | RequestVoteResponse | AppendEntries | AppendEntriesResponse | InstallSnapshot | InstallSnapshotResponse | PreVote | PreVoteResponse | Ping | Pong | ConfigUpdate | Handshake | ErrorMessage
+  alias Message = RequestVote | RequestVoteResponse | AppendEntries | AppendEntriesResponse | InstallSnapshot | InstallSnapshotResponse | PreVote | PreVoteResponse | Ping | Pong | ConfigUpdate | Request | Response | Handshake | ErrorMessage
 
   # Wraps an RPC message with the sender's node ID.
   #

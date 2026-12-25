@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+### Added
+
+- `Node#request` sends data to the leader from any node and returns its answer.
+  The leader answers with the block given to `Node#on_request`. Upgrade all nodes
+  before using it: older versions close the connection when they get a request.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added

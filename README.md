@@ -94,6 +94,22 @@ the process in that case.
 The cookie authenticates the nodes, but the traffic is not encrypted. Use a trusted
 network or a tunnel.
 
+### Requests to the Leader
+
+Only the leader accepts `propose`. With `request`, every node can ask the leader to do something,
+over the existing connections:
+
+```crystal
+# On all nodes, before `start`. Runs on the leader, in a fiber of its own.
+node.on_request { |from, data| node.propose(data, timeout: 2.seconds) }
+
+# On any node
+result = node.request("SET key value".to_slice, timeout: 3.seconds)
+```
+
+After an `Error::Timeout` the leader may still have carried out the request. All nodes need
+version 0.5.0 or newer, as older ones close the connection.
+
 ### Learner Nodes
 
 A learner is a non-voting member that receives log replication but does not participate in elections or quorum. This allows a new node to catch up on the log safely before becoming a voter -- avoiding the risk of reducing cluster availability during catch-up.
@@ -239,7 +255,7 @@ See the [design documentation](doc/) for details:
 
 | Class | Purpose |
 |-------|---------|
-| `Raft::Node` | Consensus node -- `start`, `stop`, `propose`, `read`, `add_peer`, `add_learner`, `promote_learner`, `remove_peer` |
+| `Raft::Node` | Consensus node -- `start`, `stop`, `propose`, `read`, `request`, `on_request`, `add_peer`, `add_learner`, `promote_learner`, `remove_peer` |
 | `Raft::StateMachine` | Abstract -- implement `apply`, `snapshot`, `restore` |
 | `Raft::Log::InMemory` | In-memory log for testing |
 | `Raft::Log::File` | File-backed log with crash recovery |
