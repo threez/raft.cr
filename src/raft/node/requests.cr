@@ -15,7 +15,11 @@ module Raft::Node::Requests
 
     # Both can take longer than the timeout
     if leader == @id
-      spawn { answer.send(answer_request(@id, id, data)) }
+      spawn do
+        answer.send(answer_request(@id, id, data))
+      rescue Channel::ClosedError
+        # The node was stopped in the meantime
+      end
     else
       spawn { @transport.deliver(leader, RPC::Request.new(id, data)) }
     end

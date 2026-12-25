@@ -108,8 +108,11 @@ describe "Raft::Node#request" do
       cluster.nodes.each { |node| node.on_request { |_, data| sleep 300.milliseconds; data } }
       cluster.start
       follower = follower_of(cluster)
-      spawn { sleep 50.milliseconds; follower.stop }
-      expect_raises(Raft::Error::Shutdown) { follower.request("x".to_slice) }
+      leader = cluster.wait_for_leader
+      [follower, leader].each do |node|
+        spawn { sleep 50.milliseconds; node.stop }
+        expect_raises(Raft::Error::Shutdown) { node.request("x".to_slice) }
+      end
       sleep 350.milliseconds # the late answer must not harm
     end
   end
