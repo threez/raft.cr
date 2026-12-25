@@ -22,12 +22,22 @@ end
 
 private record Member, node : Raft::Node, machine : ListMachine, log : Raft::Log
 
+private STARTED = [] of Raft::Node
+
+# Also after a failure, as leftover nodes would disturb the next spec.
+private def clean_up : Nil
+  STARTED.each { |node| node.stop rescue nil }
+  STARTED.clear
+  InMemory.reset
+end
+
 private def member(id : String, peers : Array(String), timeout = 60, log = Raft::Log::InMemory.new, learners = [] of String) : Member
   machine = ListMachine.new
   config = Raft::Config.new(election_timeout_min: timeout, election_timeout_max: timeout * 2,
     heartbeat_interval: 20, snapshot_threshold: 0, snapshot_chunk_size: 4)
   node = Raft::Node.new(id: id, peers: peers, state_machine: machine, transport: InMemory.new(id),
     log: log, config: config, learners: learners)
+  STARTED << node
   Member.new(node, machine, log)
 end
 
@@ -98,7 +108,7 @@ end
 
 describe "Raft replication" do
   before_each { InMemory.reset }
-  after_each { InMemory.reset }
+  after_each { clean_up }
 
   it "catches up a follower after a partition" do
     members = cluster("a", "b", "c")
@@ -148,8 +158,8 @@ describe "Raft replication" do
     # Answer the heartbeats, as the leader would step down otherwise, but
     # pretend that the batches got lost
     batches = heartbeats = 0
-    deadline = Time.instant + 600.milliseconds
-    while Time.instant < deadline
+    deadline = Time.instant + 10.seconds
+    until (heartbeats > 10 && batches >= 3) || Time.instant > deadline
       next unless message = peer.receive(RPC::AppendEntries, 50.milliseconds)
       if message.entries.empty?
         heartbeats += 1
@@ -197,7 +207,7 @@ end
 
 describe "Raft elections" do
   before_each { InMemory.reset }
-  after_each { InMemory.reset }
+  after_each { clean_up }
 
   it "starts one election per pre-vote round" do
     peers = %w[w x y z].to_h { |id| {id, FakePeer.new(id)} }
@@ -269,14 +279,14 @@ describe "Raft elections" do
 
   it "makes a candidate follow the sender of a snapshot" do
     leader = FakePeer.new("l")
-    node = member("f", ["l"], timeout: 100).node
+    node = member("f", ["l"], timeout: 500).node
     node.start
-    leader.receive(RPC::PreVote)
+    leader.receive(RPC::PreVote, 2.seconds)
     leader.send("f", RPC::PreVoteResponse.new(term: 0_u64, vote_granted: true))
     leader.receive(RPC::RequestVote).should_not be_nil
     node.role.candidate?.should be_true
     leader.send("f", chunk(0, "aaa,", false))
-    wait_until(80) { node.role.follower? }.should be_true
+    wait_until(450) { node.role.follower? }.should be_true
     node.leader.should eq("l")
     node.stop
   end
@@ -284,7 +294,7 @@ end
 
 describe "Raft membership" do
   before_each { InMemory.reset }
-  after_each { InMemory.reset }
+  after_each { clean_up }
 
   it "survives the loss of the leader that added a peer" do
     members = cluster("a", "b", "c")

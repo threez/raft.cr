@@ -109,6 +109,26 @@ describe "Raft failure handling" do
     cluster.stop
   end
 
+  it "steps down even if its timers are always late" do
+    log = Raft::Log::InMemory.new
+    peers = Channel(Raft::RPC::Envelope).new(1000)
+    peer = Raft::Transport::InMemory.new("p")
+    peer.start(peers)
+    # The heartbeat interval is above the lower election timeout, which looks
+    # like a node that is too busy to run its timers in time
+    node = Raft::Node.new(id: "a", peers: ["p"], state_machine: TestStateMachine.new,
+      transport: Raft::Transport::InMemory.new("a"), log: log,
+      config: Raft::Config.new(election_timeout_min: 60, election_timeout_max: 120, heartbeat_interval: 90))
+    node.start
+    wait_until do
+      peer.send("a", Raft::RPC::PreVoteResponse.new(term: 0_u64, vote_granted: true))
+      peer.send("a", Raft::RPC::RequestVoteResponse.new(term: node.metrics.term, vote_granted: true))
+      node.role.leader?
+    end.should be_true
+    wait_until { !node.role.leader? }.should be_true
+    node.stop
+  end
+
   it "stays the leader when only a minority is missing" do
     cluster = TestCluster.new(3)
     cluster.start

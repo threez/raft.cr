@@ -109,7 +109,7 @@ class Raft::Node
     @stopped = Channel(Nil).new
     @loop_fiber = nil.as(Fiber?)
     @last_contact = Hash(String, Time::Instant).new
-    @last_quorum_check = Time.instant
+    @quorum_lost_at = nil.as(Time::Instant?)
     @transport.node_id = @id
     @election_epoch = 0_u64
     @heartbeat_epoch = 0_u64

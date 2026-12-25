@@ -10,7 +10,7 @@ module Raft::Node::Leader
     @next_index = Hash(String, UInt64).new
     @match_index = Hash(String, UInt64).new
     @last_contact.clear
-    @last_quorum_check = Time.instant
+    @quorum_lost_at = nil
     update_replicators
     append_noop_entry
     notify_replicators
@@ -151,17 +151,16 @@ module Raft::Node::Leader
   # have elected another one.
   private def check_quorum : Nil
     now = Time.instant
-    # If this node itself was busy, the responses are still in the inbox
-    stalled = now - @last_quorum_check > @config.election_timeout_min.milliseconds
-    @last_quorum_check = now
-    if stalled
-      @last_contact.transform_values! { now }
+    limit = (2 * @config.election_timeout_max).milliseconds
+    active = 1 + @voters.count { |voter| (contact = @last_contact[voter]?) && now - contact <= limit }
+    if active >= quorum_size
+      @quorum_lost_at = nil
       return
     end
 
-    limit = (2 * @config.election_timeout_max).milliseconds
-    active = 1 + @voters.count { |voter| (contact = @last_contact[voter]?) && now - contact <= limit }
-    return if active >= quorum_size
+    # If this node itself was busy, the responses may only arrive now
+    lost_at = @quorum_lost_at ||= now
+    return if now - lost_at < @config.election_timeout_min.milliseconds
 
     LOGGER.warn { "Node #{@id} lost contact to the majority, stepping down (term=#{@current_term})" }
     @leader_id = nil
