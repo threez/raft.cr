@@ -130,13 +130,13 @@ describe "Raft failure handling" do
   end
 
   it "stays the leader when only a minority is missing" do
-    cluster = TestCluster.new(3)
+    cluster = TestCluster.new(3, Raft::Config.new(election_timeout_min: 300, election_timeout_max: 600, heartbeat_interval: 25))
     cluster.start
     leader = cluster.wait_for_leader
     leader.propose("x".to_slice)
     term = leader.metrics.term
     isolate(cluster, cluster.nodes.find! { |node| node != leader })
-    sleep 400.milliseconds
+    sleep 1500.milliseconds
     leader.role.leader?.should be_true
     leader.metrics.term.should eq(term)
     cluster.stop

@@ -8,6 +8,8 @@ module Raft::Node::Follower
 
     follow(msg.leader_id)
 
+    check_same_history(msg)
+
     # Entries before `first_index` are compacted, hence committed, and so are
     # guaranteed to match the leader's.
     if msg.prev_log_index > 0_u64 && msg.prev_log_index >= @log.first_index - 1
@@ -49,7 +51,42 @@ module Raft::Node::Follower
     end
     rollback_memberships(conflict.index) if conflict
     @log.append(entries)
+    undo_applied(conflict.index) if conflict && conflict.index <= @last_applied
     adopt_memberships(entries)
+  end
+
+  # Rebuilds the state without the entries from *index* on, which another leader
+  # has replaced.
+  #
+  # Only happens in active-passive mode, where both nodes can commit entries
+  # while they do not reach each other.
+  private def undo_applied(index : UInt64) : Nil
+    LOGGER.warn { "Node #{@id} drops its applied entries #{index} to #{@last_applied}, as another leader replaced them" }
+    raise_diverged if @last_snapshot_index >= index
+
+    if snapshot = @log.load_snapshot
+      @state_machine.restore(IO::Memory.new(state_of_snapshot(snapshot[2])))
+    else
+      @state_machine.restore(IO::Memory.new(@initial_state))
+    end
+    @last_applied = @last_snapshot_index
+    @commit_index = index - 1
+    apply_committed_entries
+  end
+
+  # Compacted entries are committed, so all nodes have the same. In
+  # active-passive mode this can be wrong, and must not stay unnoticed.
+  private def check_same_history(msg : RPC::AppendEntries) : Nil
+    return unless @config.active_passive?
+    base = @log.first_index - 1
+    return if base == 0
+    term = msg.prev_log_index == base ? msg.prev_log_term : msg.entries.find(&.index.==(base)).try(&.term)
+    raise_diverged if term && term != @log.term_at(base)
+  end
+
+  private def raise_diverged : NoReturn
+    raise Error::LogCorrupted.new("The snapshot of node #{@id} contains entries that another leader has replaced. " \
+                                  "Delete the data of this node and start it again")
   end
 
   private def handle_request_vote(msg : RPC::RequestVote) : Nil
@@ -97,8 +134,11 @@ module Raft::Node::Follower
 
     follow(msg.leader_id)
 
-    # Skip if we already have this or a newer snapshot applied
-    if msg.last_included_index <= @last_applied
+    # Skip if we already have this or a newer snapshot applied. In
+    # active-passive mode the applied entries can differ from the leader's.
+    diverged = msg.last_included_index >= @log.first_index && msg.last_included_index <= @last_applied &&
+               @log.term_at(msg.last_included_index) != msg.last_included_term
+    if msg.last_included_index <= @last_applied && !diverged
       send_snapshot_response(msg.leader_id, msg.last_included_index)
       return
     end
@@ -133,7 +173,8 @@ module Raft::Node::Follower
     apply_membership
     @last_applied = index
     @last_snapshot_index = index
-    @commit_index = index if index > @commit_index
+    # Everything after the snapshot was dropped if the log had diverged
+    @commit_index = index if index > @commit_index || @log.last_index == index
     @metrics.commit_index = @commit_index
     @metrics.snapshots_installed += 1
     LOGGER.info { "Node #{@id} installed snapshot (index=#{index})" }

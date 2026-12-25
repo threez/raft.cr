@@ -137,6 +137,9 @@ class Raft::Node
     @voted_for = meta.voted_for
     @metrics.term = @current_term
 
+    # In active-passive mode applied commands can be undone, see `#undo_applied`
+    @initial_state = @config.active_passive? ? @state_machine.snapshot : Bytes.empty
+
     if snap = @log.load_snapshot
       snap_index, _snap_term, snap_data = snap
       restore_snapshot(snap_index, snap_data)

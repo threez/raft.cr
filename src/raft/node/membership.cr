@@ -139,15 +139,21 @@ module Raft::Node::Membership
   # Restores the state machine and the membership from a snapshot of *index*.
   private def restore_snapshot(index : UInt64, data : Bytes) : Nil
     if data.size >= SNAPSHOT_MAGIC.size + 4 && data[0, SNAPSHOT_MAGIC.size] == SNAPSHOT_MAGIC
-      data += SNAPSHOT_MAGIC.size
-      size = IO::ByteFormat::BigEndian.decode(UInt32, data[0, 4])
-      decoded = decode_membership(IO::Memory.new(data[4, size]))
+      header = data + SNAPSHOT_MAGIC.size
+      size = IO::ByteFormat::BigEndian.decode(UInt32, header[0, 4])
+      decoded = decode_membership(IO::Memory.new(header[4, size]))
       raise Error::LogCorrupted.new("Snapshot has an unknown membership format") unless decoded
       @memberships.reject! { |state| state.index <= index }
       @memberships.unshift(State.new(index, *decoded))
-      data += 4 + size
     end
-    @state_machine.restore(IO::Memory.new(data))
+    @state_machine.restore(IO::Memory.new(state_of_snapshot(data)))
+  end
+
+  # The part of a snapshot that belongs to the state machine.
+  private def state_of_snapshot(data : Bytes) : Bytes
+    return data unless data.size >= SNAPSHOT_MAGIC.size + 4 && data[0, SNAPSHOT_MAGIC.size] == SNAPSHOT_MAGIC
+    data += SNAPSHOT_MAGIC.size
+    data + (4 + IO::ByteFormat::BigEndian.decode(UInt32, data[0, 4]))
   end
 
   private def encode_membership(voters : Array(String), learners : Array(String)) : Bytes

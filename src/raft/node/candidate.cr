@@ -41,7 +41,7 @@ module Raft::Node::Candidate
     @pre_vote_active = false
     @role = Role::Candidate
     @metrics.role = "candidate"
-    @current_term += 1
+    @current_term = next_election_term
     @voted_for = @id
     @leader_id = nil
     persist_state
@@ -64,6 +64,16 @@ module Raft::Node::Candidate
     end
 
     check_election_won
+  end
+
+  # In active-passive mode both nodes can win without the vote of the other. They
+  # take turns with the terms, as entries with the same index and term are
+  # considered to be the same.
+  private def next_election_term : UInt64
+    term = @current_term + 1
+    return term unless @config.active_passive? && @voters.size == 1
+    turn = @id < @voters.first ? 1 : 0
+    term % 2 == turn ? term : term + 1
   end
 
   private def handle_request_vote_response(from : String, msg : RPC::RequestVoteResponse) : Nil

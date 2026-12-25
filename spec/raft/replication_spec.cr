@@ -41,6 +41,25 @@ private def member(id : String, peers : Array(String), timeout = 60, log = Raft:
   Member.new(node, machine, log)
 end
 
+# Has applied "one" (entry 2) and "two" (entry 3) on its own.
+private def diverged_node(snapshot_after : Int32) : {FakePeer, Raft::Node, ListMachine}
+  winner = FakePeer.new("l")
+  machine = ListMachine.new
+  node = Raft::Node.new(id: "a", peers: ["l"], state_machine: machine, transport: InMemory.new("a"),
+    log: Raft::Log::InMemory.new, config: Raft::Config.new(election_timeout_min: 60, election_timeout_max: 120,
+    heartbeat_interval: 20, snapshot_threshold: 0, active_passive: true))
+  STARTED << node
+  node.start
+  wait_until { node.role.leader? }.should be_true
+  {"one", "two"}.each_with_index(2) do |command, index|
+    node.propose(command.to_slice)
+    node.snapshot if index == snapshot_after
+  end
+  while winner.receive(RPC::Message, 1.millisecond)
+  end
+  {winner, node, machine}
+end
+
 private def cluster(*ids) : Array(Member)
   ids.to_a.map { |id| member(id, ids.to_a - [id]) }
 end
@@ -289,6 +308,52 @@ describe "Raft elections" do
     wait_until(450) { node.role.follower? }.should be_true
     node.leader.should eq("l")
     node.stop
+  end
+end
+
+# Nodes that commit alone, while another leader may replace what they applied.
+describe "Raft active-passive mode" do
+  before_each { InMemory.reset }
+  after_each { clean_up }
+
+  it "never has two leaders in the same term" do
+    InMemory.partition("a", "b")
+    config = Raft::Config.new(election_timeout_min: 40, election_timeout_max: 60, heartbeat_interval: 10, active_passive: true)
+    nodes = {"a" => "b", "b" => "a"}.map do |id, peer|
+      Raft::Node.new(id: id, peers: [peer], state_machine: ListMachine.new, transport: InMemory.new(id),
+        log: Raft::Log::InMemory.new, config: config)
+    end
+    STARTED.concat(nodes)
+    nodes.each(&.start)
+    wait_until { nodes.all?(&.role.leader?) }.should be_true
+    # Entries with the same index and term are considered to be the same
+    nodes.map(&.metrics.term).uniq!.size.should eq(2)
+  end
+
+  it "rebuilds the state from the snapshot when applied entries are replaced" do
+    winner, node, machine = diverged_node(snapshot_after: 2)
+    # Entry 1 is the no-op of the node, so "one" is entry 2
+    winner.send("a", append(9, 2, 1, [op(3, 9, "new")], commit: 3))
+    winner.receive(RPC::AppendEntriesResponse).not_nil!.success?.should be_true
+    machine.applied.should eq(%w[one new])
+    node.running?.should be_true
+    node.stop
+  end
+
+  it "takes a snapshot that replaces applied entries" do
+    winner, node, machine = diverged_node(snapshot_after: 0)
+    winner.send("a", RPC::InstallSnapshot.new(term: 9_u64, leader_id: "l", last_included_index: 3_u64,
+      last_included_term: 9_u64, offset: 0_u64, data: "other,".to_slice, done: true))
+    winner.receive(RPC::InstallSnapshotResponse).not_nil!.last_included_index.should eq(3)
+    machine.applied.should eq(%w[other])
+    node.stop
+  end
+
+  it "stops if the replaced entries are in its snapshot" do
+    winner, node, _ = diverged_node(snapshot_after: 3)
+    winner.send("a", append(9, 3, 9, [op(4, 9, "new")], commit: 4))
+    wait_until { !node.running? }.should be_true
+    node.error.should be_a(Raft::Error::LogCorrupted)
   end
 end
 

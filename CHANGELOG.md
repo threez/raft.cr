@@ -60,6 +60,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - With `-Dpreview_mt` or a parallel execution context, replicators read the log
   and other state while the event loop changed it. This could crash the process,
   or send entries together with a commit index from another term.
+- In active-passive mode, the node that lost its entries after a partition kept
+  their effects in its state machine and skipped those of the other node. It now
+  rebuilds its state, or stops if the entries are already in its snapshot.
+- In active-passive mode both nodes could lead the same term, so that different
+  entries looked the same and the nodes never became equal again.
 - RTT tuning had no effect on the leader, and ignored membership changes.
 - `Metrics` did not keep `term`, `commit_index` and `role` up to date.
 - TCP peers were identified by IP address. Clusters with host names, or with more

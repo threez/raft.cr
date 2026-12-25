@@ -145,7 +145,7 @@ For 2-node clusters, standard Raft requires both nodes for quorum — if one fai
 config = Raft::Config.new(active_passive: true)
 ```
 
-**Trade-off**: During a network partition, both nodes may accept writes. When the partition heals, the node with the lower term loses its divergent entries. Use only when availability is more important than strict consistency.
+**Trade-off**: During a network partition, both nodes may accept writes. When the partition heals, the node with the lower term loses its divergent entries and rebuilds its state without them. If they are already part of its snapshot, it stops with an error: delete its data and start it again. Use only when availability is more important than strict consistency.
 
 ## Example: Distributed KV Store
 

@@ -494,7 +494,8 @@ describe "Raft Integration" do
 
       node1.start
       node2.start
-      wait_until { node1.role.leader? || node2.role.leader? }.should be_true
+      # At first both can win an election
+      wait_until { node1.role.leader? != node2.role.leader? && node1.leader == node2.leader }.should be_true
 
       leader = node1.role.leader? ? node1 : node2
       follower = node1.role.leader? ? node2 : node1
@@ -524,6 +525,13 @@ describe "Raft Integration" do
       surviving_leader = node1.role.leader? ? node1 : node2
       result = surviving_leader.propose("after-heal".to_slice)
       result.should eq("after-heal".to_slice)
+
+      # The loser drops its own writes and takes over those of the winner
+      wait_until { sm1.applied == sm2.applied }.should be_true
+      written = sm1.applied.map { |command| String.new(command) }
+      lost = surviving_leader == leader ? "follower-side" : "leader-side"
+      written.should contain("after-heal")
+      written.should_not contain(lost)
 
       node1.stop
       node2.stop
