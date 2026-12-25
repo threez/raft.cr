@@ -24,10 +24,16 @@ class PipeIO < IO
 end
 
 class TestStateMachine < Raft::StateMachine
-  getter applied = Array(Bytes).new
+  @applied = Array(Bytes).new
+  # Specs may read on another thread than the node applies
+  @lock = Mutex.new
+
+  def applied : Array(Bytes)
+    @lock.synchronize { @applied.dup }
+  end
 
   def apply(command : Bytes) : Bytes
-    @applied << command
+    @lock.synchronize { @applied << command }
     command
   end
 
@@ -41,10 +47,11 @@ class TestStateMachine < Raft::StateMachine
   end
 
   def restore(io : IO) : Nil
-    @applied = Array(Bytes).new
+    applied = Array(Bytes).new
     until io.peek.try(&.empty?)
-      @applied << Bytes.new(io.read_bytes(Int32)).tap { |command| io.read_fully(command) }
+      applied << Bytes.new(io.read_bytes(Int32)).tap { |command| io.read_fully(command) }
     end
+    @lock.synchronize { @applied = applied }
   end
 end
 

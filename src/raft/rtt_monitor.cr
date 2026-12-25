@@ -31,6 +31,8 @@ class Raft::RTTMonitor
 
   def initialize(@node_id : String, @transport : Transport, @config : Config,
                  @is_leader : -> Bool)
+    # The event loop records the answers, maybe on another thread
+    @lock = Mutex.new
     @sequence = 0_u64
     @pending = Hash(UInt64, {String, Time::Instant}).new
     @peer_rtts = Hash(String, PeerRTT).new
@@ -43,9 +45,11 @@ class Raft::RTTMonitor
 
   # Changes the peers to measure. Forgets the samples of the others.
   def peers=(peers : Array(String)) : Nil
-    @peers = peers
-    @peer_rtts.select!(peers)
-    peers.each { |peer_id| @peer_rtts[peer_id] ||= PeerRTT.new }
+    @lock.synchronize do
+      @peers = peers
+      @peer_rtts.select!(peers)
+      peers.each { |peer_id| @peer_rtts[peer_id] ||= PeerRTT.new }
+    end
   end
 
   # Starts the background measurement fiber.
@@ -62,8 +66,8 @@ class Raft::RTTMonitor
 
   # Called by the node when a Pong is received. Records the RTT sample.
   def record_pong(from : String, sequence : UInt64) : Nil
-    if pending = @pending.delete(sequence)
-      peer_id, sent_at = pending
+    @lock.synchronize do
+      peer_id, sent_at = @pending.delete(sequence) || return
       return unless peer_id == from
       rtt_ms = (Time.instant - sent_at).total_milliseconds
       if peer = @peer_rtts[from]?
@@ -76,13 +80,15 @@ class Raft::RTTMonitor
   # Returns current RTT statistics per peer.
   def rtt_stats : Hash(String, {min: Float64, avg: Float64, max: Float64})
     result = Hash(String, {min: Float64, avg: Float64, max: Float64}).new
-    @peer_rtts.each do |peer_id, peer|
-      next if peer.samples.empty?
-      result[peer_id] = {
-        min: peer.samples.min,
-        avg: peer.samples.sum / peer.samples.size,
-        max: peer.samples.max,
-      }
+    @lock.synchronize do
+      @peer_rtts.each do |peer_id, peer|
+        next if peer.samples.empty?
+        result[peer_id] = {
+          min: peer.samples.min,
+          avg: peer.samples.sum / peer.samples.size,
+          max: peer.samples.max,
+        }
+      end
     end
     result
   end
@@ -96,10 +102,10 @@ class Raft::RTTMonitor
       next unless @is_leader.call
 
       # Send ping to each peer. Lost pongs from the last round do not matter.
-      @pending.clear
+      @lock.synchronize { @pending.clear }
       @peers.each do |peer_id|
         @sequence += 1
-        @pending[@sequence] = {peer_id, Time.instant}
+        @lock.synchronize { @pending[@sequence] = {peer_id, Time.instant} }
         @transport.send(peer_id, RPC::Ping.new(sequence: @sequence))
       end
 
@@ -115,8 +121,8 @@ class Raft::RTTMonitor
 
   private def tune_and_distribute : Nil
     all_samples = Array(Float64).new
-    @peer_rtts.each_value do |peer|
-      all_samples.concat(peer.samples) unless peer.samples.empty?
+    @lock.synchronize do
+      @peer_rtts.each_value { |peer| all_samples.concat(peer.samples) }
     end
 
     return if all_samples.empty?

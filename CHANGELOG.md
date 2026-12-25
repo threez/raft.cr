@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `Node#stop` waits for the event loop. After an exception in the event loop the
   node stops by itself.
 - A leader that lost contact to the majority steps down.
+- Custom `Raft::Log` implementations must allow reads from other threads if the
+  program uses several.
 - `Transport#send` must not block in custom transports. They can implement the new
   `Transport#deliver` for snapshots.
 - `Node#peers` never contains the node itself.
@@ -55,6 +57,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   elections. `Log::File` now writes on a thread of its own (Crystal 1.22 or newer).
 - A pre-vote response that arrived after winning the election made the leader
   start another one.
+- With `-Dpreview_mt` or a parallel execution context, replicators read the log
+  and other state while the event loop changed it. This could crash the process,
+  or send entries together with a commit index from another term.
 - RTT tuning had no effect on the leader, and ignored membership changes.
 - `Metrics` did not keep `term`, `commit_index` and `role` up to date.
 - TCP peers were identified by IP address. Clusters with host names, or with more

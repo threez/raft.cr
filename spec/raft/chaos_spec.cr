@@ -58,7 +58,9 @@ private class Chaos
     end
   end
 
-  getter acknowledged = Set(String).new
+  @acknowledged = Set(String).new
+  # Clients and nodes run in parallel with `-Dpreview_mt`
+  @lock = Mutex.new
   getter crashes = 0
   @calm = false
   @stopping = false
@@ -69,6 +71,10 @@ private class Chaos
     @base = File.join(Dir.tempdir, "raft-chaos-#{Random::Secure.hex(8)}")
     @members = Hash(String, Member).new
     IDS.each { |id| @members[id] = Member.new(id, File.join(@base, id), @random, -> { @calm }) }
+  end
+
+  def acknowledged : Set(String)
+    @lock.synchronize { @acknowledged.dup }
   end
 
   def run(time : Time::Span) : Nil
@@ -120,7 +126,9 @@ private class Chaos
     until @stopping
       command = "c#{number}-#{count += 1}"
       # Not retried, so each command may appear at most once
-      acknowledged << command if try_propose(command)
+      if try_propose(command)
+        @lock.synchronize { @acknowledged << command }
+      end
       sleep @random.rand(5).milliseconds
     end
   end
@@ -138,7 +146,7 @@ private class Chaos
   end
 
   private def try_propose(command : String) : Bool
-    leaders = @members.values.select(&.node.role.leader?)
+    leaders = @lock.synchronize { @members.values }.select(&.node.role.leader?)
     return false if leaders.empty?
     leaders.sample(@random).node.propose(command.to_slice, 500.milliseconds)
     true
@@ -146,19 +154,26 @@ private class Chaos
     false
   end
 
-  # Replaces a node by one that starts from the files as they are now. Nothing
-  # else runs between copying them and silencing the old node.
+  # Replaces a node by one that starts from the files as they are now. The old
+  # one is silenced first, so all it has ever sent is based on these files.
   private def crash(id : String) : Nil
     old = @members[id]
     @generation += 1
     dir = File.join(@base, "#{id}-#{@generation}")
-    FileUtils.cp_r(old.dir, dir)
     old.transport.dead = true
+    Dir.mkdir_p(dir)
+    # With threads the node can still write. The snapshot is always saved before
+    # the log gets compacted, so it must not be older than the log.
+    %w[log.bin snapshot.bin metadata.bin].each do |name|
+      source = File.join(old.dir, name)
+      FileUtils.cp(source, dir) if File.exists?(source)
+    end
     old.node.stop
     old.log.close
     @crashes += 1
     sleep @random.rand(100).milliseconds
-    @members[id] = Member.new(id, dir, @random, -> { @calm })
+    member = Member.new(id, dir, @random, -> { @calm })
+    @lock.synchronize { @members[id] = member }
   end
 
   private def split : Nil

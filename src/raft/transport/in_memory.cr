@@ -8,6 +8,7 @@
 class Raft::Transport::InMemory < Raft::Transport
   @@registry = Hash(String, Channel(RPC::Envelope)).new
   @@partitions = Set({String, String}).new
+  @@lock = Mutex.new
 
   # Creates an in-memory transport registered under *node_id*.
   def initialize(@node_id : String)
@@ -17,7 +18,7 @@ class Raft::Transport::InMemory < Raft::Transport
 
   def start(inbox : Channel(RPC::Envelope)) : Nil
     @inbox = inbox
-    @@registry[@node_id] = inbox
+    @@lock.synchronize { @@registry[@node_id] = inbox }
   end
 
   def send(peer_id : String, message : RPC::Message) : Nil
@@ -36,33 +37,39 @@ class Raft::Transport::InMemory < Raft::Transport
 
   def stop : Nil
     # A restarted node may have registered under the same ID already
-    @@registry.delete(@node_id) if @@registry[@node_id]?.same?(@inbox)
+    @@lock.synchronize do
+      @@registry.delete(@node_id) if @@registry[@node_id]?.same?(@inbox)
+    end
   end
 
   # Clears all registrations and partitions. Call in `before_each` blocks.
   def self.reset : Nil
-    @@registry.clear
-    @@partitions.clear
+    @@lock.synchronize do
+      @@registry.clear
+      @@partitions.clear
+    end
   end
 
   # Simulates a network partition between nodes *a* and *b* (bidirectional).
   def self.partition(a : String, b : String) : Nil
-    @@partitions << {a, b}
+    @@lock.synchronize { @@partitions << {a, b} }
   end
 
   # Removes the partition between nodes *a* and *b*, restoring connectivity.
   def self.heal(a : String, b : String) : Nil
-    @@partitions.delete({a, b})
-    @@partitions.delete({b, a})
+    @@lock.synchronize do
+      @@partitions.delete({a, b})
+      @@partitions.delete({b, a})
+    end
   end
 
   # Removes all partitions.
   def self.heal_all : Nil
-    @@partitions.clear
+    @@lock.synchronize { @@partitions.clear }
   end
 
   private def channel_to(peer_id : String) : Channel(RPC::Envelope)?
-    @@registry[peer_id]? unless partitioned?(peer_id)
+    @@lock.synchronize { @@registry[peer_id]? unless partitioned?(peer_id) }
   end
 
   private def partitioned?(peer_id : String) : Bool

@@ -160,15 +160,15 @@ class Raft::Log::File < Raft::Log
     end
 
     def first_index : UInt64
-      @base_index + 1
+      @lock.synchronize { @base_index + 1 }
     end
 
     def last_index : UInt64
-      @base_index + @slots.size
+      @lock.synchronize { unlocked_last_index }
     end
 
     def last_term : UInt64
-      @slots.empty? ? @base_term : @slots.last.term
+      @lock.synchronize { @slots.empty? ? @base_term : @slots.last.term }
     end
 
     def append(entry : Entry) : Nil
@@ -210,8 +210,13 @@ class Raft::Log::File < Raft::Log
     end
 
     def term_at(index : UInt64) : UInt64?
-      return @base_term if index == @base_index && index > 0
-      slot_at(index).try(&.term)
+      @lock.synchronize do
+        if index == @base_index && index > 0
+          @base_term
+        else
+          slot_at(index).try(&.term)
+        end
+      end
     end
 
     def slice(from : UInt64, to : UInt64) : Array(Entry)
@@ -232,7 +237,7 @@ class Raft::Log::File < Raft::Log
       index = Math.max(index, first_index)
       slot = slot_at(index)
       return unless slot
-      @lock.synchronize { @slots.truncate(0, (index - first_index).to_i) }
+      @lock.synchronize { @slots.truncate(0, (index - @base_index - 1).to_i) }
       run_on_disk do
         @writer.flush
         @writer.truncate(slot.offset)
@@ -264,8 +269,13 @@ class Raft::Log::File < Raft::Log
       rewrite(up_to, base_term, slice(up_to + 1, last_index))
     end
 
+    private def unlocked_last_index : UInt64
+      @base_index + @slots.size
+    end
+
+    # Only for the writer, or while holding `@lock`.
     private def slot_at(index : UInt64) : Slot?
-      return if index <= @base_index || index > last_index
+      return if index <= @base_index || index > unlocked_last_index
       @slots[index - @base_index - 1]
     end
 

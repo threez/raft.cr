@@ -10,6 +10,10 @@
 # Any message can get lost. If nothing is confirmed for a whole election
 # timeout, the replicator starts over from the confirmed position.
 #
+# With `-Dpreview_mt` or a parallel execution context the replicator can run on
+# another thread than the event loop, so all they share is the log, which locks
+# itself, and atomic values.
+#
 # When the follower needs entries that are already compacted, the replicator
 # sends the snapshot in chunks via `InstallSnapshot` and waits until it is
 # installed.
@@ -26,10 +30,12 @@ class Raft::Node::Replicator
 
   def initialize(@peer_id : String, @node_id : String, @transport : Transport,
                  @log : Log, @current_term : UInt64,
-                 @next_index : Hash(String, UInt64),
+                 next_index : UInt64,
                  @commit_index : Pointer(UInt64),
                  @config : Config,
                  @on_error : Exception -> Nil)
+    @next_index = Atomic(UInt64).new(next_index)
+    @running = Atomic(Bool).new(false)
     @notify_channel = Channel(Nil).new(1)
     @ack_channel = Channel(Bool).new(@config.max_inflight_rpcs)
     @pipeline_next_index = 1_u64
@@ -41,18 +47,17 @@ class Raft::Node::Replicator
     @last_progress = Time.instant
     @sent_commit = 0_u64
     @retry_after = @config.election_timeout_max.milliseconds
-    @running = false
   end
 
   # Starts the replication fiber for this peer.
   def start : Nil
-    @running = true
+    @running.set(true)
     spawn(name: "replicator-#{@peer_id}") { run }
   end
 
   # Stops the replication fiber, closing notification channels.
   def stop : Nil
-    @running = false
+    @running.set(false)
     @notify_channel.close
     @ack_channel.close
   end
@@ -68,6 +73,11 @@ class Raft::Node::Replicator
     end
   end
 
+  # Sets the index of the first entry that the peer has not confirmed.
+  def next_index=(index : UInt64) : Nil
+    @next_index.set(index)
+  end
+
   # Called by the leader event loop after each `AppendEntriesResponse`.
   # *success* false resets the pipeline cursor to the last confirmed position.
   def ack(success : Bool) : Nil
@@ -80,7 +90,7 @@ class Raft::Node::Replicator
   private def run : Nil
     @pipeline_next_index = confirmed_next
 
-    while @running
+    while @running.get
       update_progress
       send_snapshot_if_needed
       unless @awaiting_snapshot
@@ -99,11 +109,12 @@ class Raft::Node::Replicator
     end
   rescue Channel::ClosedError
   rescue ex
-    @on_error.call(ex)
+    # Once stopped, the owner may have closed the log
+    @on_error.call(ex) if @running.get
   end
 
   private def confirmed_next : UInt64
-    @next_index[@peer_id]? || 1_u64
+    @next_index.get
   end
 
   private def heartbeat_interval : Time::Span
@@ -146,7 +157,7 @@ class Raft::Node::Replicator
   private def send_snapshot_if_needed : Nil
     return if @awaiting_snapshot || confirmed_next >= @log.first_index
     snapshot = @log.load_snapshot
-    return unless snapshot
+    return unless snapshot && @running.get
     index, term, data = snapshot
     send_snapshot(index, @log.term_at(index) || term, data)
     @awaiting_snapshot = index
@@ -168,9 +179,9 @@ class Raft::Node::Replicator
     entries = next_batch
     return false if entries.empty?
     entries_end = entries.last.index
+    return false unless send_append_entries(@pipeline_next_index - 1, entries)
     @last_progress = Time.instant if @inflight.empty?
     @inflight << entries_end
-    send_append_entries(@pipeline_next_index - 1, entries)
     @pipeline_next_index = entries_end + 1
     true
   end
@@ -192,13 +203,19 @@ class Raft::Node::Replicator
     send_append_entries(confirmed_next - 1, [] of Log::Entry)
   end
 
-  private def send_append_entries(prev_index : UInt64, entries : Array(Log::Entry)) : Nil
+  # Returns `false` if the log changed in the meantime, so nothing was sent.
+  private def send_append_entries(prev_index : UInt64, entries : Array(Log::Entry)) : Bool
     prev_term = @log.term_at(prev_index)
+    return false if prev_term.nil? && prev_index > 0 && !entries.empty?
     # While waiting for a snapshot the previous entry is compacted. Index 0
     # matches any log and claims nothing.
     prev_index = 0_u64 unless prev_term
 
     commit = @commit_index.value
+    # The event loop stops this replicator before it lets another leader change
+    # the log or the commit index. So if it still runs, all values read above
+    # belong together and to this term.
+    return false unless @running.get
     @last_sent = Time.instant
     @sent_commit = commit
     @transport.send(@peer_id, RPC::AppendEntries.new(
@@ -209,13 +226,14 @@ class Raft::Node::Replicator
       entries: entries,
       leader_commit: commit,
     ))
+    true
   end
 
   private def send_snapshot(last_index : UInt64, last_term : UInt64, data : Bytes) : Nil
     chunk_size = @config.snapshot_chunk_size
     offset = 0_u64
 
-    while @running && offset < data.size
+    while @running.get && offset < data.size
       remaining = data.size - offset
       chunk_len = Math.min(remaining, chunk_size)
       chunk = data[offset, chunk_len]

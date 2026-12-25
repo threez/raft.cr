@@ -77,6 +77,7 @@ module Raft::Node::Leader
       # even fall below the confirmed one, if the follower lost its log.
       current = @next_index[from]
       @next_index[from] = Math.max(1_u64, Math.min(current - 1, msg.match_index + 1))
+      replicator.next_index = @next_index[from]
       replicator.ack(false)
     end
   end
@@ -84,6 +85,7 @@ module Raft::Node::Leader
   private def confirm_replicated(peer : String, replicator : Replicator, index : UInt64) : Nil
     if index >= @next_index[peer]
       @next_index[peer] = index + 1
+      replicator.next_index = index + 1
       replicator.ack(true)
     end
     if index > @match_index[peer]
@@ -209,7 +211,7 @@ module Raft::Node::Leader
         transport: @transport,
         log: @log,
         current_term: @current_term,
-        next_index: @next_index,
+        next_index: @next_index[peer],
         commit_index: pointerof(@commit_index),
         config: @config,
         on_error: ->(ex : Exception) { fail(ex) },
