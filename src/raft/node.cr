@@ -146,6 +146,8 @@ class Raft::Node
       @last_applied = snap_index
       @commit_index = snap_index
       @last_snapshot_index = snap_index
+      @metrics.commit_index = snap_index
+      @metrics.applied_index = snap_index
     end
 
     # Entries after the snapshot may never have reached a majority, so they must
@@ -557,6 +559,7 @@ class Raft::Node
     end
 
     flush_apply_batch
+    @metrics.applied_index = @last_applied
 
     # Auto-snapshot when threshold is exceeded.
     # The leader keeps the entries that some peer has not replicated yet, to

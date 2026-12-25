@@ -75,6 +75,7 @@ src/
 │   ├── rpc.cr                     # RPC message structs + Envelope + Message union
 │   ├── rpc/codec.cr               # TLV binary serialization
 │   ├── metrics.cr                 # Observable counters
+│   ├── prometheus.cr              # Optional collector for prometheus.cr, not loaded by raft.cr
 │   ├── state_machine.cr           # Abstract state machine interface
 │   ├── config.cr                  # Cluster configuration
 │   ├── error.cr                   # Error hierarchy

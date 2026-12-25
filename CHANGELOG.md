@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `Raft::PrometheusCollector` exports nodes to Prometheus. It is optional: add the
+  shard [prometheus](https://github.com/threez/prometheus.cr) to your application
+  and `require "raft/prometheus"`.
+- `Metrics#applied_index`.
+
+### Fixed
+
+- `Metrics#commit_index` was 0 after a restart from a snapshot, until the next commit.
+
 ## [0.3.0] - 2026-12-25
 
 ### Changed
