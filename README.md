@@ -72,7 +72,7 @@ result = node.propose("SET key value".to_slice)
 # 4. Linearizable read (confirms leadership, then reads locally)
 value = node.read("GET key".to_slice)
 
-# 5. Membership changes
+# 5. Membership changes (leader only, block until committed)
 node.add_peer("node-4")           # add a voting member
 node.add_learner("node-5")        # add a non-voting learner
 node.promote_learner("node-5")    # promote to voter once caught up
@@ -97,6 +97,11 @@ node.promote_learner("new-node")
 # Optionally remove an old member to maintain cluster size:
 node.remove_peer("old-node")
 ```
+
+The membership is stored in the log and in snapshots, and takes precedence over the
+`peers` passed to `Raft::Node.new` after a restart. A removed node is not told about
+its removal, so stop it afterwards. The leader cannot remove itself: stop it, then
+remove it on its successor.
 
 ### RTT Auto-Tuning
 

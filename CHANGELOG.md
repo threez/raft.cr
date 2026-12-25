@@ -16,8 +16,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - After a restart, log entries newer than the snapshot are applied once a leader
   confirms that they are committed, not in `Node#initialize`.
 
+- **Do not mix this version with 0.2.3 or older in one cluster.** Stop all nodes,
+  then upgrade. Snapshots and `Config` entries have a new format.
+- Membership changes made with older versions are ignored, as they did not record
+  the leader. When upgrading, pass the actual members to `Node.new`.
+- `add_peer`, `add_learner`, `promote_learner` and `remove_peer` block until the
+  change is committed, and are carried out one at a time.
+- `Node#peers` never contains the node itself.
+
 ### Fixed
 
+- A follower that missed messages was never contacted again.
+- Followers adopted the leader's peer list after a membership change, so they
+  counted themselves as a peer, forgot the leader and could not elect a new one.
+- Membership changes are undone when their entry is truncated, and survive log
+  compaction.
+- A lost snapshot chunk led to a corrupt state machine, and a snapshot counted as
+  installed after its first chunk.
+- Followers far behind catch up in a few round trips instead of one per entry.
+- Late pre-vote responses started additional elections.
+- A node with an old term but the longest log could prevent any election.
+- A candidate did not step down when it received a snapshot from the leader.
+- Responses from an earlier term could count as confirmation of newer entries.
 - A restart no longer applies uncommitted entries.
 - Entries appended while the log was being compacted were lost.
 - Entries appended after recovering from an incomplete write were lost on the

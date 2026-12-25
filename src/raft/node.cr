@@ -20,9 +20,10 @@ require "log"
 # node.stop
 # ```
 class Raft::Node
-  include Follower  # :nodoc:
-  include Candidate # :nodoc:
-  include Leader    # :nodoc:
+  include Follower   # :nodoc:
+  include Candidate  # :nodoc:
+  include Leader     # :nodoc:
+  include Membership # :nodoc:
 
   # :nodoc:
   LOGGER = ::Log.for("raft.node")
@@ -49,7 +50,7 @@ class Raft::Node
 
   # Returns all peer IDs (voters + learners).
   def peers : Array(String)
-    @voters + @learners
+    @voters + @learners.reject(@id)
   end
 
   @voted_for : String?
@@ -75,6 +76,9 @@ class Raft::Node
                  learners : Array(String) = [] of String)
     @voters = peers
     @learners = learners
+    @voter = !learners.includes?(@id)
+    @memberships = [] of Membership::State
+    @membership_requests = Deque(MembershipRequest).new
     @role = Role::Follower
     @current_term = 0_u64
     @voted_for = nil
@@ -90,9 +94,11 @@ class Raft::Node
     @pending_requests = Deque(PendingRequest).new
     @votes_received = Set(String).new
     @pre_votes_received = Set(String).new
+    @pre_vote_active = false
     @next_index = Hash(String, UInt64).new
     @match_index = Hash(String, UInt64).new
     @snapshot_buffer = nil
+    @snapshot_source = {0_u64, 0_u64}
     @last_snapshot_index = 0_u64
     @metrics = Metrics.new
     @rtt_monitor = @config.rtt_tuning? ? RTTMonitor.new(@id, @transport, @config, -> { @role.leader? }) : nil
@@ -101,6 +107,8 @@ class Raft::Node
     @apply_buf_indices = Array(UInt64).new(64)
     @apply_buf_commands = Array(Bytes).new(64)
 
+    @memberships << initial_membership(peers, learners)
+
     meta = @log.load_metadata
     @current_term = meta.current_term
     @voted_for = meta.voted_for
@@ -108,7 +116,7 @@ class Raft::Node
 
     if snap = @log.load_snapshot
       snap_index, _snap_term, snap_data = snap
-      @state_machine.restore(IO::Memory.new(snap_data))
+      restore_snapshot(snap_index, snap_data)
       @last_applied = snap_index
       @commit_index = snap_index
       @last_snapshot_index = snap_index
@@ -117,14 +125,8 @@ class Raft::Node
     # Entries after the snapshot may never have reached a majority, so they must
     # not be applied yet. The membership is different: a node always uses the
     # latest one in its log, committed or not.
-    config_data = nil
-    @log.each_in_range(@log.first_index, @log.last_index) do |entry|
-      config_data = entry.data if entry.entry_type.config?
-    end
-    if config_data
-      voters, learners = decode_config(config_data)
-      apply_config(voters, learners)
-    end
+    @log.each_in_range(@log.first_index, @log.last_index) { |entry| adopt_membership_entry(entry) }
+    apply_membership
   end
 
   # Starts the node's event loop, transport, and election timer.
@@ -154,10 +156,11 @@ class Raft::Node
   # to *compact_to*.
   private def take_snapshot(compact_to : UInt64) : Nil
     return if @last_applied <= @last_snapshot_index
-    data = @state_machine.snapshot
+    data = encode_snapshot(@state_machine.snapshot)
     term = @log.term_at(@last_applied) || raise Error::LogCorrupted.new("Applied entry #{@last_applied} is missing")
     @log.save_snapshot(@last_applied, term, data, compact_to)
     @last_snapshot_index = @last_applied
+    prune_memberships
     @metrics.snapshots_installed += 1
     LOGGER.info { "Node #{@id} snapshot taken (index=#{@last_applied}, compacted to #{compact_to})" }
   end
@@ -210,72 +213,63 @@ class Raft::Node
 
   # Adds a new voting peer to the cluster.
   #
-  # Appends a `Config` log entry with the updated peer list. The change
-  # is applied immediately on the leader and replicated to followers.
-  # Must be called on the leader node.
+  # Like all membership changes, this blocks until the change is committed.
+  # Changes are carried out one at a time, so concurrent calls wait for each
+  # other. Must be called on the leader node.
+  #
+  # The new peer counts toward the quorum immediately. Prefer `add_learner`
+  # followed by `promote_learner`, so that it can catch up first.
   #
   # Raises `Error::ConfigChange` if the peer already exists.
-  # Raises `Error::NotLeader` if this node is not the leader.
+  # Raises `Error::NotLeader` if this node is not the leader, or stops being the
+  # leader before the change is committed.
   def add_peer(peer_id : String) : Nil
-    raise Error::Shutdown.new("Node is shut down") unless @running
-    raise Error::NotLeader.new(@leader_id) unless @role.leader?
-    raise Error::ConfigChange.new("Peer #{peer_id} already exists") if @voters.includes?(peer_id) || @learners.includes?(peer_id)
-
-    new_voters = @voters + [peer_id]
-    append_config_entry(new_voters, @learners)
-    notify_replicators
+    change_membership(:add_voter, peer_id)
   end
 
-  # Adds a new non-voting learner to the cluster.
+  # Adds a new non-voting learner to the cluster and blocks until the change is
+  # committed.
   #
   # The learner receives log replication and snapshots but does not
   # participate in elections or quorum. Use `promote_learner` to
   # convert to a voting member once caught up.
   #
   # Raises `Error::ConfigChange` if the peer already exists.
-  # Raises `Error::NotLeader` if this node is not the leader.
+  # Raises `Error::NotLeader` like `add_peer`.
   def add_learner(peer_id : String) : Nil
-    raise Error::Shutdown.new("Node is shut down") unless @running
-    raise Error::NotLeader.new(@leader_id) unless @role.leader?
-    raise Error::ConfigChange.new("Peer #{peer_id} already exists") if @voters.includes?(peer_id) || @learners.includes?(peer_id)
-
-    new_learners = @learners + [peer_id]
-    append_config_entry(@voters, new_learners)
-    notify_replicators
+    change_membership(:add_learner, peer_id)
   end
 
-  # Promotes a learner to a voting member.
+  # Promotes a learner to a voting member and blocks until the change is
+  # committed.
   #
   # Raises `Error::ConfigChange` if the peer is not a learner.
-  # Raises `Error::NotLeader` if this node is not the leader.
+  # Raises `Error::NotLeader` like `add_peer`.
   def promote_learner(peer_id : String) : Nil
-    raise Error::Shutdown.new("Node is shut down") unless @running
-    raise Error::NotLeader.new(@leader_id) unless @role.leader?
-    raise Error::ConfigChange.new("Peer #{peer_id} is not a learner") unless @learners.includes?(peer_id)
-
-    new_voters = @voters + [peer_id]
-    new_learners = @learners.reject { |pid| pid == peer_id }
-    append_config_entry(new_voters, new_learners)
+    change_membership(:promote, peer_id)
   end
 
-  # Removes a peer (voter or learner) from the cluster.
+  # Removes a peer (voter or learner) from the cluster and blocks until the
+  # change is committed.
   #
-  # Appends a `Config` log entry with the updated peer list. Must be
-  # called on the leader node.
+  # The removed node is not told, so stop it afterwards. To remove the leader,
+  # stop it and call this on its successor.
   #
-  # Raises `Error::ConfigChange` if the peer does not exist.
-  # Raises `Error::NotLeader` if this node is not the leader.
+  # Raises `Error::ConfigChange` if the peer does not exist or is the leader.
+  # Raises `Error::NotLeader` like `add_peer`.
   def remove_peer(peer_id : String) : Nil
+    change_membership(:remove, peer_id)
+  end
+
+  private def change_membership(change : MembershipRequest::Change, peer_id : String) : Nil
     raise Error::Shutdown.new("Node is shut down") unless @running
     raise Error::NotLeader.new(@leader_id) unless @role.leader?
-    unless @voters.includes?(peer_id) || @learners.includes?(peer_id)
-      raise Error::ConfigChange.new("Peer #{peer_id} not found")
-    end
 
-    new_voters = @voters.reject { |pid| pid == peer_id }
-    new_learners = @learners.reject { |pid| pid == peer_id }
-    append_config_entry(new_voters, new_learners)
-    notify_replicators
+    ch = Channel(ClientResponse).new(1)
+    @inbox.send(MembershipRequest.new(change, peer_id, ch))
+    response = ch.receive
+    return if response.success?
+    raise(response.error || Error::NotLeader.new(response.leader_hint))
   end
 
   private def spawn_rpc_bridge : Nil
@@ -343,6 +337,9 @@ class Raft::Node
       dispatch_rpc(msg.from, rpc)
     when ClientRequest
       handle_client_request_batch([msg])
+    when MembershipRequest
+      @membership_requests << msg
+      @role.leader? ? process_membership_changes : reject_pending_requests
     when TimerTick
       handle_timer(msg)
     end
@@ -378,6 +375,7 @@ class Raft::Node
     @current_term = new_term
     @voted_for = nil
     @leader_id = nil
+    @pre_vote_active = false
     become_follower unless @role.follower?
     persist_state
     @metrics.term = @current_term
@@ -419,8 +417,7 @@ class Raft::Node
         resolve_pending(entry.index, Bytes.empty) if @role.leader?
       elsif entry.entry_type.config?
         flush_apply_batch
-        voters, learners = decode_config(entry.data)
-        apply_config(voters, learners) unless @role.leader? # leader already applied on propose
+        resolve_pending(entry.index, Bytes.empty) if @role.leader?
       end
     end
 
@@ -460,67 +457,6 @@ class Raft::Node
     end
   end
 
-  private def apply_config(new_voters : Array(String), new_learners : Array(String)) : Nil
-    @voters = new_voters
-    @learners = new_learners
-    LOGGER.info { "Node #{@id} config updated: voters=#{@voters} learners=#{@learners}" }
-    update_replicators_for_config if @role.leader?
-  end
-
-  private def append_config_entry(new_voters : Array(String), new_learners : Array(String)) : Nil
-    data = encode_config(new_voters, new_learners)
-    entry = Raft::Log::Entry.new(
-      index: @log.last_index + 1,
-      term: @current_term,
-      entry_type: Raft::Log::EntryType::Config,
-      data: data,
-    )
-    @log.append(entry)
-    apply_config(new_voters, new_learners)
-  end
-
-  private def encode_config(voters : Array(String), learners : Array(String)) : Bytes
-    io = IO::Memory.new
-    io.write_byte(1_u8) # version 1: voters + learners
-    encode_string_list(io, voters)
-    encode_string_list(io, learners)
-    io.to_slice
-  end
-
-  private def decode_config(data : Bytes) : {Array(String), Array(String)}
-    io = IO::Memory.new(data, writeable: false)
-    first_byte = io.read_byte || 0_u8
-    if first_byte == 1_u8
-      # Version 1: voters + learners
-      voters = decode_string_list(io)
-      learners = decode_string_list(io)
-      {voters, learners}
-    else
-      # Legacy format (version 0): first_byte is part of u32 count, all entries are voters
-      io.pos = 0
-      voters = decode_string_list(io)
-      {voters, [] of String}
-    end
-  end
-
-  private def encode_string_list(io : IO, list : Array(String)) : Nil
-    io.write_bytes(list.size.to_u32, IO::ByteFormat::BigEndian)
-    list.each do |str|
-      io.write_bytes(str.bytesize.to_u16, IO::ByteFormat::BigEndian)
-      io.write(str.to_slice)
-    end
-  end
-
-  private def decode_string_list(io : IO) : Array(String)
-    count = io.read_bytes(UInt32, IO::ByteFormat::BigEndian)
-    Array(String).new(count.to_i) do
-      len = io.read_bytes(UInt16, IO::ByteFormat::BigEndian)
-      buf = Bytes.new(len)
-      io.read_fully(buf) if len > 0
-      String.new(buf)
-    end
-  end
-
   private def reset_election_timer : Nil
     @election_epoch += 1
     epoch = @election_epoch
@@ -541,8 +477,8 @@ class Raft::Node
     case tick.kind
     when .election?
       return unless tick.epoch == @election_epoch
-      # Learners must not participate in elections
-      start_pre_vote if (@role.follower? || @role.candidate?) && !@learners.includes?(@id)
+      # Learners and removed nodes must not participate in elections
+      start_pre_vote if !@role.leader? && @voter
     when .heartbeat?
       notify_replicators if @role.leader?
     end

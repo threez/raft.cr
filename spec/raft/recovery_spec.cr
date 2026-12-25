@@ -108,14 +108,17 @@ describe "Raft recovery" do
     commands = (0...17).map { |i| "v#{i}" }
     commands.each { |command| leader.propose(command.to_slice) }
 
-    # The leader's log as it is now, before `stop` takes another snapshot
-    index, term, data = logs[leader.id].load_snapshot.not_nil!
+    # Restart from the leader's log as it is now, before `stop` takes another
+    # snapshot
+    index, term, _ = logs[leader.id].load_snapshot.not_nil!
+    machine = ListMachine.new
+    node(leader.id, ids - [leader.id], machine, logs[leader.id])
     rest = [] of String
     logs[leader.id].each_in_range(index + 1, logs[leader.id].last_index) { |entry| rest << String.new(entry.data) }
     nodes.each(&.stop)
 
     term.should be > 0
-    (String.new(data).split(",") + rest).should eq(commands)
+    (machine.applied + rest).should eq(commands)
   end
 
   it "continues replication after installing a snapshot" do

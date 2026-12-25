@@ -158,3 +158,24 @@ Written atomically via tmp+rename. `voted_for_len = 0` means no vote.
 Written atomically via tmp+rename. After a successful snapshot, log entries
 are compacted (rewritten excluding old entries). This normally removes entries up
 to `last_index`, but the leader keeps those that a peer has not replicated yet.
+
+`data` starts with the cluster membership, followed by the bytes returned by
+`StateMachine#snapshot`. `InstallSnapshot` transfers the same data:
+
+```
+┌────────────┬────────────────┬──────────────┬───────────────┐
+│ "RAFTSNP2" │ membership_len │ membership   │ state machine │
+│ 8 bytes    │ 4 bytes        │ N bytes      │ N bytes       │
+│ ASCII      │ UInt32 BE      │ see below    │ raw bytes     │
+└────────────┴────────────────┴──────────────┴───────────────┘
+```
+
+Data without this prefix (written up to version 0.2.3) is passed to the state
+machine as it is.
+
+### Membership
+
+Used in snapshots and as the data of `Config` entries: a version byte (`2`), then
+the voters and the learners. Each list is a `UInt32 BE` count followed by strings
+with a `UInt16 BE` length. The voters include the leader. Entries of version 1
+(up to 0.2.3) did not, and are ignored.

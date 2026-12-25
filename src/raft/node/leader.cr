@@ -5,17 +5,11 @@ module Raft::Node::Leader
     @leader_id = @id
     cancel_election_timer
 
-    next_idx = @log.last_index + 1
     @next_index = Hash(String, UInt64).new
     @match_index = Hash(String, UInt64).new
-    all_peers = @voters + @learners
-    all_peers.each do |peer|
-      @next_index[peer] = next_idx
-      @match_index[peer] = 0_u64
-    end
-
+    update_replicators
     append_noop_entry
-    start_replicators
+    notify_replicators
     start_heartbeat_timer
     @metrics.role = "leader"
   end
@@ -66,19 +60,30 @@ module Raft::Node::Leader
   end
 
   private def handle_append_entries_response(from : String, msg : RPC::AppendEntriesResponse) : Nil
-    return unless @role.leader?
+    # A response from an earlier term says nothing about the current log
+    return unless @role.leader? && msg.term == @current_term
+    replicator = @replicators[from]?
+    return unless replicator
 
     if msg.success?
-      if msg.match_index > (@match_index[from]? || 0_u64)
-        @match_index[from] = msg.match_index
-        @next_index[from] = msg.match_index + 1
-        advance_commit_index
-        @replicators[from]?.try(&.ack(true))
-      end
+      confirm_replicated(from, replicator, msg.match_index)
     else
-      current = @next_index[from]? || 1_u64
-      @next_index[from] = Math.max(1_u64, current - 1)
-      @replicators[from]?.try(&.ack(false))
+      # The follower hints at the last entry that can match. The next index may
+      # even fall below the confirmed one, if the follower lost its log.
+      current = @next_index[from]
+      @next_index[from] = Math.max(1_u64, Math.min(current - 1, msg.match_index + 1))
+      replicator.ack(false)
+    end
+  end
+
+  private def confirm_replicated(peer : String, replicator : Replicator, index : UInt64) : Nil
+    if index >= @next_index[peer]
+      @next_index[peer] = index + 1
+      replicator.ack(true)
+    end
+    if index > @match_index[peer]
+      @match_index[peer] = index
+      advance_commit_index
     end
   end
 
@@ -99,18 +104,15 @@ module Raft::Node::Leader
       @commit_index = new_commit
       @metrics.commit_index = @commit_index
       apply_committed_entries
+      process_membership_changes
     end
   end
 
   private def handle_install_snapshot_response(from : String, msg : RPC::InstallSnapshotResponse) : Nil
-    return unless @role.leader?
+    return unless @role.leader? && msg.term == @current_term
     return if msg.last_included_index == 0_u64
-
-    if msg.last_included_index > (@match_index[from]? || 0_u64)
-      @match_index[from] = msg.last_included_index
-      @next_index[from] = msg.last_included_index + 1
-      advance_commit_index
-      @replicators[from]?.try(&.ack(true))
+    if replicator = @replicators[from]?
+      confirm_replicated(from, replicator, msg.last_included_index)
     end
   end
 
@@ -128,26 +130,11 @@ module Raft::Node::Leader
   end
 
   private def reject_pending_requests : Nil
+    while req = @membership_requests.shift?
+      req.response_channel.send(ClientResponse.new(success: false, data: Bytes.empty, leader_hint: @leader_id))
+    end
     while req = @pending_requests.shift?
       req.channel.send(ClientResponse.new(success: false, data: Bytes.empty, leader_hint: @leader_id))
-    end
-  end
-
-  private def start_replicators : Nil
-    (@voters + @learners).each do |peer|
-      next if @replicators.has_key?(peer)
-      replicator = Replicator.new(
-        peer_id: peer,
-        node_id: @id,
-        transport: @transport,
-        log: @log,
-        current_term: @current_term,
-        next_index: @next_index,
-        commit_index: pointerof(@commit_index),
-        config: @config,
-      )
-      @replicators[peer] = replicator
-      replicator.start
     end
   end
 
@@ -160,39 +147,32 @@ module Raft::Node::Leader
     @replicators.each_value(&.notify)
   end
 
-  private def update_replicators_for_config : Nil
-    return unless @role.leader?
+  # Starts replicators for new peers and stops those of removed ones.
+  private def update_replicators : Nil
+    current = peers
 
-    all_peers = @voters + @learners
-
-    # Stop replicators for removed peers
-    removed = @replicators.keys - all_peers
-    removed.each do |peer_id|
-      @replicators[peer_id]?.try(&.stop)
-      @replicators.delete(peer_id)
-      @next_index.delete(peer_id)
-      @match_index.delete(peer_id)
+    (@replicators.keys - current).each do |peer|
+      @replicators.delete(peer).try(&.stop)
+      @next_index.delete(peer)
+      @match_index.delete(peer)
     end
 
-    # Start replicators for new peers
-    next_idx = @log.last_index + 1
-    all_peers.each do |peer|
-      unless @replicators.has_key?(peer)
-        @next_index[peer] = next_idx
-        @match_index[peer] = 0_u64
-        replicator = Replicator.new(
-          peer_id: peer,
-          node_id: @id,
-          transport: @transport,
-          log: @log,
-          current_term: @current_term,
-          next_index: @next_index,
-          commit_index: pointerof(@commit_index),
-          config: @config,
-        )
-        @replicators[peer] = replicator
-        replicator.start
-      end
+    current.each do |peer|
+      next if @replicators.has_key?(peer)
+      @next_index[peer] = @log.last_index + 1
+      @match_index[peer] = 0_u64
+      replicator = Replicator.new(
+        peer_id: peer,
+        node_id: @id,
+        transport: @transport,
+        log: @log,
+        current_term: @current_term,
+        next_index: @next_index,
+        commit_index: pointerof(@commit_index),
+        config: @config,
+      )
+      @replicators[peer] = replicator
+      replicator.start
     end
   end
 
