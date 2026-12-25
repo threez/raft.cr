@@ -10,7 +10,9 @@ module Raft::Node::Follower
     become_follower unless @role.follower?
     reset_election_timer
 
-    if msg.prev_log_index > 0_u64
+    # Entries before `first_index` are compacted, hence committed, and so are
+    # guaranteed to match the leader's.
+    if msg.prev_log_index > 0_u64 && msg.prev_log_index >= @log.first_index - 1
       prev_term = @log.term_at(msg.prev_log_index)
       if prev_term.nil? || prev_term != msg.prev_log_term
         send_append_response(msg.leader_id, false, 0_u64)
@@ -93,6 +95,7 @@ module Raft::Node::Follower
         @state_machine.restore(IO::Memory.new(snapshot_data))
         @log.save_snapshot(msg.last_included_index, msg.last_included_term, snapshot_data)
         @last_applied = msg.last_included_index
+        @last_snapshot_index = msg.last_included_index
         @commit_index = msg.last_included_index if msg.last_included_index > @commit_index
         @metrics.snapshots_installed += 1
         LOGGER.info { "Node #{@id} installed snapshot (index=#{msg.last_included_index})" }

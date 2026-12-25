@@ -107,7 +107,7 @@ always anchored to the confirmed `@next_index` rather than the optimistic cursor
 Heartbeat responses do not trigger `Replicator#ack` — they carry no new
 `match_index` information and are not part of the pipeline window.
 
-When a follower is too far behind (behind the snapshot index), the replicator
+When a follower is too far behind (it needs entries that are already compacted), the replicator
 sends the snapshot in chunks via `InstallSnapshot` instead of `AppendEntries`,
 and resets both cursors to `snap_index + 1`.
 

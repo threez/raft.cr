@@ -67,8 +67,9 @@ class Raft::Node
   # - *config* — tuning parameters; sensible defaults are provided (see `Config`)
   # - *learners* — IDs of non-voting observer nodes (optional, default empty)
   #
-  # Restores state from a prior snapshot and replays any uncommitted log entries
-  # so the node is immediately consistent on restart.
+  # Restores state from a prior snapshot. Log entries after the snapshot are
+  # applied once a leader confirms that they are committed, so the state machine
+  # can lag behind for a moment after a restart.
   def initialize(@id : String, peers : Array(String), @state_machine : StateMachine,
                  @transport : Transport, @log : Raft::Log, @config : Config = Config.new,
                  learners : Array(String) = [] of String)
@@ -105,7 +106,6 @@ class Raft::Node
     @voted_for = meta.voted_for
     @metrics.term = @current_term
 
-    # Recover state from snapshot and/or log replay
     if snap = @log.load_snapshot
       snap_index, _snap_term, snap_data = snap
       @state_machine.restore(IO::Memory.new(snap_data))
@@ -113,9 +113,17 @@ class Raft::Node
       @commit_index = snap_index
       @last_snapshot_index = snap_index
     end
-    if @log.last_index > @commit_index
-      @commit_index = @log.last_index
-      apply_committed_entries
+
+    # Entries after the snapshot may never have reached a majority, so they must
+    # not be applied yet. The membership is different: a node always uses the
+    # latest one in its log, committed or not.
+    config_data = nil
+    @log.each_in_range(@log.first_index, @log.last_index) do |entry|
+      config_data = entry.data if entry.entry_type.config?
+    end
+    if config_data
+      voters, learners = decode_config(config_data)
+      apply_config(voters, learners)
     end
   end
 
@@ -139,27 +147,19 @@ class Raft::Node
   # Called automatically when the number of applied entries since the last
   # snapshot exceeds `Config#snapshot_threshold`. Can also be called manually.
   def snapshot : Nil
-    return if @last_applied == 0_u64
-    return if @last_applied <= @last_snapshot_index
-    data = @state_machine.snapshot
-    @log.save_snapshot(@last_applied, @current_term, data)
-    @last_snapshot_index = @last_applied
-    @metrics.snapshots_installed += 1
-    LOGGER.info { "Node #{@id} snapshot taken (index=#{@last_applied})" }
+    take_snapshot(compact_to: @last_applied)
   end
 
-  # Takes a snapshot of state at @last_applied but compacts the log only
-  # up to *compact_index*. Used by the leader to avoid compacting entries
-  # that peers have not yet replicated.
-  private def snapshot_at(compact_index : UInt64) : Nil
-    return if @last_applied == 0_u64 || compact_index == 0_u64
-    return if compact_index <= @last_snapshot_index
+  # Snapshots the state at `@last_applied`, but removes only the log entries up
+  # to *compact_to*.
+  private def take_snapshot(compact_to : UInt64) : Nil
+    return if @last_applied <= @last_snapshot_index
     data = @state_machine.snapshot
-    term = @log.term_at(compact_index) || @current_term
-    @log.save_snapshot(compact_index, term, data)
-    @last_snapshot_index = compact_index
+    term = @log.term_at(@last_applied) || raise Error::LogCorrupted.new("Applied entry #{@last_applied} is missing")
+    @log.save_snapshot(@last_applied, term, data, compact_to)
+    @last_snapshot_index = @last_applied
     @metrics.snapshots_installed += 1
-    LOGGER.info { "Node #{@id} snapshot taken (index=#{compact_index}, applied=#{@last_applied})" }
+    LOGGER.info { "Node #{@id} snapshot taken (index=#{@last_applied}, compacted to #{compact_to})" }
   end
 
   # Gracefully shuts down the node, stopping replicators and the transport.
@@ -427,16 +427,15 @@ class Raft::Node
     flush_apply_batch
 
     # Auto-snapshot when threshold is exceeded.
-    # On the leader, compact only up to min(match_index) so we don't remove
-    # entries that live peers still need — avoiding unnecessary snapshot sends.
+    # The leader keeps the entries that some peer has not replicated yet, to
+    # avoid having to send that peer the whole snapshot.
     threshold = @config.snapshot_threshold
     if threshold > 0 && (@last_applied - @last_snapshot_index) >= threshold.to_u64
+      compact_to = @last_applied
       if @role.leader? && !@match_index.empty?
-        safe_index = @match_index.values.min
-        snapshot_at(safe_index) if safe_index > @last_snapshot_index
-      else
-        snapshot
+        compact_to = Math.min(compact_to, @match_index.values.min)
       end
+      take_snapshot(compact_to)
     end
   end
 

@@ -63,17 +63,15 @@ class Raft::Node::Replicator
     while @running
       confirmed_next = @next_index[@peer_id]? || 1_u64
 
-      # Check if follower is behind the snapshot
-      if !awaiting_snapshot_ack
+      # The follower needs entries that are already compacted
+      if !awaiting_snapshot_ack && confirmed_next < @log.first_index
         if snapshot = @log.load_snapshot
           snap_index, snap_term, snap_data = snapshot
-          if confirmed_next <= snap_index
-            send_snapshot(snap_index, snap_term, snap_data)
-            @next_index[@peer_id] = snap_index + 1
-            @pipeline_next_index = snap_index + 1
-            @inflight = 0
-            awaiting_snapshot_ack = true
-          end
+          send_snapshot(snap_index, @log.term_at(snap_index) || snap_term, snap_data)
+          @next_index[@peer_id] = snap_index + 1
+          @pipeline_next_index = snap_index + 1
+          @inflight = 0
+          awaiting_snapshot_ack = true
         end
       end
 

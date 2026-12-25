@@ -103,18 +103,35 @@ See `Raft::Transport::Handshake` source for the implementation.
 
 ### log.bin — Append-only entry file
 
+The file starts with a 24-byte header that names the last compacted entry
+(both numbers are 0 if nothing was compacted). The first record in the file is
+the entry `base_index + 1`, and indexes have no gaps.
+
+```
+┌────────────┬────────────┬────────────┐
+│ "RAFTLOG2" │ base_index │ base_term  │
+│ 8 bytes    │ 8 bytes    │ 8 bytes    │
+│ ASCII      │ UInt64 BE  │ UInt64 BE  │
+└────────────┴────────────┴────────────┘
+```
+
 Each entry is a fixed-header record:
 
 ```
-┌──────────┬──────────┬───────────┬──────────────┬──────────────┐
-│ Index    │ Term     │ Type      │ Data Length  │ Data         │
-│ 8 bytes  │ 8 bytes  │ 1 byte    │ 4 bytes      │ N bytes      │
-│ UInt64BE │ UInt64BE │ UInt8     │ UInt32BE     │ raw bytes    │
-└──────────┴──────────┴───────────┴──────────────┴──────────────┘
+┌──────────┬──────────┬──────────┬───────────┬──────────────┬──────────────┐
+│ CRC32    │ Index    │ Term     │ Type      │ Data Length  │ Data         │
+│ 4 bytes  │ 8 bytes  │ 8 bytes  │ 1 byte    │ 4 bytes      │ N bytes      │
+│ UInt32BE │ UInt64BE │ UInt64BE │ UInt8     │ UInt32BE     │ raw bytes    │
+└──────────┴──────────┴──────────┴───────────┴──────────────┴──────────────┘
 ```
 
-Header is 21 bytes + variable-length data. Incomplete trailing records
-(from a crash mid-write) are detected during index rebuild and ignored.
+The record header is 25 bytes. The checksum covers everything after itself,
+including the data. When the file is opened, an incomplete record at the end
+(from a crash mid-write) is cut off. A bad checksum or a gap anywhere else
+raises `Error::LogCorrupted`.
+
+Files written by versions up to 0.2.3 have no file header and no checksums.
+They are converted on open. Older versions cannot read the converted file.
 
 ### metadata.bin — Current term and voted-for
 
@@ -139,4 +156,5 @@ Written atomically via tmp+rename. `voted_for_len = 0` means no vote.
 ```
 
 Written atomically via tmp+rename. After a successful snapshot, log entries
-up to `last_index` are compacted (rewritten excluding old entries).
+are compacted (rewritten excluding old entries). This normally removes entries up
+to `last_index`, but the leader keeps those that a peer has not replicated yet.
