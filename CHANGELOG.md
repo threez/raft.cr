@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
 ### Changed
 
 - `log.bin` has a new format with a file header and a CRC32 per record. Existing
@@ -15,7 +17,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `term_at` must keep reporting the last compacted entry.
 - After a restart, log entries newer than the snapshot are applied once a leader
   confirms that they are committed, not in `Node#initialize`.
-
 - **Do not mix this version with 0.2.3 or older in one cluster.** Stop all nodes,
   then upgrade. Snapshots and `Config` entries have a new format.
 - Membership changes made with older versions are ignored, as they did not record
