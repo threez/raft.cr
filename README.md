@@ -69,10 +69,15 @@ node.start
 # 3. Propose commands (leader only, blocks until committed)
 result = node.propose("SET key value".to_slice)
 
+# Without a timeout this waits as long as the node is the leader. After a timeout or
+# a lost leadership the command may still be committed, so retry only commands that
+# are idempotent.
+result = node.propose("SET key value".to_slice, timeout: 2.seconds)
+
 # 4. Linearizable read (confirms leadership, then reads locally)
 value = node.read("GET key".to_slice)
 
-# 5. Membership changes
+# 5. Membership changes (leader only, block until committed)
 node.add_peer("node-4")           # add a voting member
 node.add_learner("node-5")        # add a non-voting learner
 node.promote_learner("node-5")    # promote to voter once caught up
@@ -82,6 +87,13 @@ node.remove_peer("node-4")        # remove a voter or learner
 node.stop
 ```
 
+`StateMachine#apply` must not raise. If it does, or if the disk fails, the node stops
+and hands over to the other nodes. Check `node.running?` and `node.error` to restart
+the process in that case.
+
+The cookie authenticates the nodes, but the traffic is not encrypted. Use a trusted
+network or a tunnel.
+
 ### Learner Nodes
 
 A learner is a non-voting member that receives log replication but does not participate in elections or quorum. This allows a new node to catch up on the log safely before becoming a voter -- avoiding the risk of reducing cluster availability during catch-up.
@@ -90,6 +102,9 @@ A learner is a non-voting member that receives log replication but does not part
 # On the leader: add a learner
 node.add_learner("new-node")
 
+# With `Transport::TCP`, first call this on all nodes:
+# transport.set_peer_address("new-node", "10.0.0.4", 7000)
+#
 # The learner receives all log entries and snapshots via replication.
 # Once it has caught up, promote it to a full voting member:
 node.promote_learner("new-node")
@@ -97,6 +112,11 @@ node.promote_learner("new-node")
 # Optionally remove an old member to maintain cluster size:
 node.remove_peer("old-node")
 ```
+
+The membership is stored in the log and in snapshots, and takes precedence over the
+`peers` passed to `Raft::Node.new` after a restart. A removed node is not told about
+its removal, so stop it afterwards. The leader cannot remove itself: stop it, then
+remove it on its successor.
 
 ### RTT Auto-Tuning
 
@@ -110,9 +130,12 @@ config = Raft::Config.new(
 ```
 
 Tuning formula:
-- Heartbeat interval = 1.5x median RTT (clamped to 10ms–5000ms)
+- Heartbeat interval = 1.5x median RTT (at most 5000ms)
 - Election timeout min = 10x median RTT
 - Election timeout max = 20x median RTT
+
+The configured timeouts are lower limits, since a fast network does not make the
+disk any faster.
 
 ### Active-Passive Mode
 
@@ -122,7 +145,7 @@ For 2-node clusters, standard Raft requires both nodes for quorum — if one fai
 config = Raft::Config.new(active_passive: true)
 ```
 
-**Trade-off**: During a network partition, both nodes may accept writes. When the partition heals, the node with the lower term loses its divergent entries. Use only when availability is more important than strict consistency.
+**Trade-off**: During a network partition, both nodes may accept writes. When the partition heals, the node with the lower term loses its divergent entries and rebuilds its state without them. If they are already part of its snapshot, it stops with an error: delete its data and start it again. Use only when availability is more important than strict consistency.
 
 ## Example: Distributed KV Store
 

@@ -15,11 +15,16 @@ module Raft
     end
   end
 
-  # Raised when an operation exceeds its deadline. Reserved for future use.
+  # Raised when an operation exceeds its deadline. Its outcome is unknown: the
+  # command may still be committed later.
   class Error::Timeout < Error; end
 
-  # Raised when an operation is attempted on a node that has been shut down.
+  # Raised when an operation is attempted on a node that has been shut down, or
+  # is interrupted by the shutdown. In the latter case its outcome is unknown.
   class Error::Shutdown < Error; end
+
+  # Raised when a command is larger than `Node::MAX_COMMAND_SIZE`.
+  class Error::CommandTooLarge < Error; end
 
   # Raised when an unknown command is received by a state machine.
   class Error::UnknownCommand < Error; end

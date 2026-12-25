@@ -20,12 +20,17 @@ require "log"
 # node.stop
 # ```
 class Raft::Node
-  include Follower  # :nodoc:
-  include Candidate # :nodoc:
-  include Leader    # :nodoc:
+  include Follower   # :nodoc:
+  include Candidate  # :nodoc:
+  include Leader     # :nodoc:
+  include Membership # :nodoc:
 
   # :nodoc:
   LOGGER = ::Log.for("raft.node")
+  # A leader keeps log entries for peers that lag behind by up to this many
+  # snapshot thresholds. Beyond that they get a snapshot, so that a dead peer
+  # does not make the log grow forever.
+  MAX_RETAINED_SNAPSHOTS = 10_u64
 
   # This node's unique identifier within the cluster.
   getter id : String
@@ -35,6 +40,17 @@ class Raft::Node
   getter leader_id : String?
   # Observable counters and state. See `Metrics`.
   getter metrics : Metrics
+
+  # Whether the node takes part in the cluster. `false` before `#start`, after
+  # `#stop` and after a failure, see `#error`.
+  getter? running : Bool
+  # The exception that made the node stop, e.g. from the state machine or the
+  # disk. The node cannot be started again. Create a new one, which recovers
+  # from the log.
+  getter error : Exception?
+
+  # Largest command accepted by `#propose`, in bytes.
+  MAX_COMMAND_SIZE = 64 * 1024 * 1024
 
   # Returns the ID of the current leader, or `nil` if unknown.
   # Alias for `#leader_id`.
@@ -49,9 +65,10 @@ class Raft::Node
 
   # Returns all peer IDs (voters + learners).
   def peers : Array(String)
-    @voters + @learners
+    @voters + @learners.reject(@id)
   end
 
+  @config : Config
   @voted_for : String?
   @leader_id : String?
   @snapshot_buffer : IO::Memory?
@@ -67,13 +84,18 @@ class Raft::Node
   # - *config* — tuning parameters; sensible defaults are provided (see `Config`)
   # - *learners* — IDs of non-voting observer nodes (optional, default empty)
   #
-  # Restores state from a prior snapshot and replays any uncommitted log entries
-  # so the node is immediately consistent on restart.
+  # Restores state from a prior snapshot. Log entries after the snapshot are
+  # applied once a leader confirms that they are committed, so the state machine
+  # can lag behind for a moment after a restart.
   def initialize(@id : String, peers : Array(String), @state_machine : StateMachine,
-                 @transport : Transport, @log : Raft::Log, @config : Config = Config.new,
+                 @transport : Transport, @log : Raft::Log, config : Config = Config.new,
                  learners : Array(String) = [] of String)
+    @config = config.dup # RTT tuning changes it
     @voters = peers
     @learners = learners
+    @voter = !learners.includes?(@id)
+    @memberships = [] of Membership::State
+    @membership_requests = Deque(MembershipRequest).new
     @role = Role::Follower
     @current_term = 0_u64
     @voted_for = nil
@@ -83,15 +105,23 @@ class Raft::Node
     @inbox = Channel(NodeMessage).new(256)
     @rpc_inbox = Channel(RPC::Envelope).new(256)
     @running = false
+    @stopping = false
+    @stopped = Channel(Nil).new
+    @loop_fiber = nil.as(Fiber?)
+    @last_contact = Hash(String, Time::Instant).new
+    @quorum_lost_at = nil.as(Time::Instant?)
+    @transport.node_id = @id
     @election_epoch = 0_u64
     @heartbeat_epoch = 0_u64
     @replicators = Hash(String, Replicator).new
     @pending_requests = Deque(PendingRequest).new
     @votes_received = Set(String).new
     @pre_votes_received = Set(String).new
+    @pre_vote_active = false
     @next_index = Hash(String, UInt64).new
     @match_index = Hash(String, UInt64).new
     @snapshot_buffer = nil
+    @snapshot_source = {0_u64, 0_u64}
     @last_snapshot_index = 0_u64
     @metrics = Metrics.new
     @rtt_monitor = @config.rtt_tuning? ? RTTMonitor.new(@id, @transport, @config, -> { @role.leader? }) : nil
@@ -100,23 +130,29 @@ class Raft::Node
     @apply_buf_indices = Array(UInt64).new(64)
     @apply_buf_commands = Array(Bytes).new(64)
 
+    @memberships << initial_membership(peers, learners)
+
     meta = @log.load_metadata
     @current_term = meta.current_term
     @voted_for = meta.voted_for
     @metrics.term = @current_term
 
-    # Recover state from snapshot and/or log replay
+    # In active-passive mode applied commands can be undone, see `#undo_applied`
+    @initial_state = @config.active_passive? ? @state_machine.snapshot : Bytes.empty
+
     if snap = @log.load_snapshot
       snap_index, _snap_term, snap_data = snap
-      @state_machine.restore(IO::Memory.new(snap_data))
+      restore_snapshot(snap_index, snap_data)
       @last_applied = snap_index
       @commit_index = snap_index
       @last_snapshot_index = snap_index
     end
-    if @log.last_index > @commit_index
-      @commit_index = @log.last_index
-      apply_committed_entries
-    end
+
+    # Entries after the snapshot may never have reached a majority, so they must
+    # not be applied yet. The membership is different: a node always uses the
+    # latest one in its log, committed or not.
+    @log.each_in_range(@log.first_index, @log.last_index) { |entry| adopt_membership_entry(entry) }
+    apply_membership
   end
 
   # Starts the node's event loop, transport, and election timer.
@@ -125,8 +161,9 @@ class Raft::Node
   # Call `#stop` to shut down.
   def start : Nil
     return if @running
-    @running = true
+    raise Error::Shutdown.new("A stopped node cannot be started again") if @stopping
     @transport.start(@rpc_inbox)
+    @running = true
     spawn_rpc_bridge
     reset_election_timer
     spawn_event_loop
@@ -139,42 +176,48 @@ class Raft::Node
   # Called automatically when the number of applied entries since the last
   # snapshot exceeds `Config#snapshot_threshold`. Can also be called manually.
   def snapshot : Nil
-    return if @last_applied == 0_u64
-    return if @last_applied <= @last_snapshot_index
-    data = @state_machine.snapshot
-    @log.save_snapshot(@last_applied, @current_term, data)
-    @last_snapshot_index = @last_applied
-    @metrics.snapshots_installed += 1
-    LOGGER.info { "Node #{@id} snapshot taken (index=#{@last_applied})" }
+    # After a failure the state may not match `@last_applied`
+    raise Error::Shutdown.new("Node has failed", cause: @error) if @error
+
+    if @running && Fiber.current != @loop_fiber
+      done = Channel(Nil).new
+      begin
+        @inbox.send(SnapshotRequest.new(done))
+        done.receive?
+      rescue Channel::ClosedError
+        # stopping, which includes a snapshot
+      end
+      raise Error::Shutdown.new("Node has failed", cause: @error) if @error
+      return
+    end
+    take_snapshot(compact_to: @last_applied)
   end
 
-  # Takes a snapshot of state at @last_applied but compacts the log only
-  # up to *compact_index*. Used by the leader to avoid compacting entries
-  # that peers have not yet replicated.
-  private def snapshot_at(compact_index : UInt64) : Nil
-    return if @last_applied == 0_u64 || compact_index == 0_u64
-    return if compact_index <= @last_snapshot_index
-    data = @state_machine.snapshot
-    term = @log.term_at(compact_index) || @current_term
-    @log.save_snapshot(compact_index, term, data)
-    @last_snapshot_index = compact_index
-    @metrics.snapshots_installed += 1
-    LOGGER.info { "Node #{@id} snapshot taken (index=#{compact_index}, applied=#{@last_applied})" }
+  # Snapshots the state at `@last_applied`, but removes only the log entries up
+  # to *compact_to*.
+  private def take_snapshot(compact_to : UInt64) : Nil
+    return if @last_applied <= @last_snapshot_index
+    data = encode_snapshot(@state_machine.snapshot)
+    term = @log.term_at(@last_applied) || raise Error::LogCorrupted.new("Applied entry #{@last_applied} is missing")
+    @log.save_snapshot(@last_applied, term, data, compact_to)
+    @last_snapshot_index = @last_applied
+    prune_memberships
+    @metrics.snapshots_taken += 1
+    LOGGER.info { "Node #{@id} snapshot taken (index=#{@last_applied}, compacted to #{compact_to})" }
   end
 
   # Gracefully shuts down the node, stopping replicators and the transport.
   # Takes a final snapshot before stopping for fast recovery on restart.
+  #
+  # Waits until the event loop has finished. Raises if the final snapshot fails.
   def stop : Nil
     return unless @running
     @running = false
-    @rtt_monitor.try(&.stop)
-    stop_replicators
-    reject_pending_requests
-    snapshot if @last_applied > @last_snapshot_index
-    @transport.stop
-    @inbox.close
-    @rpc_inbox.close
-    LOGGER.info { "Node #{@id} stopped" }
+    request_stop
+    # The state machine may call this, but cannot wait for itself
+    return if Fiber.current == @loop_fiber
+    @stopped.receive?
+    @error.try { |ex| raise ex }
   end
 
   # Proposes a command to the cluster for replication.
@@ -182,151 +225,223 @@ class Raft::Node
   # Blocks the calling fiber until the command is committed by a majority
   # and applied to the state machine. Returns the state machine's response.
   #
-  # Raises `Error::NotLeader` if this node is not the current leader.
+  # Raises `Error::NotLeader` if this node is not the current leader, or stops
+  # being the leader. In the latter case the command may still be committed by
+  # the next leader, so make commands idempotent if you retry them.
   # Raises `Error::Shutdown` if the node has been stopped.
-  def propose(command : Bytes) : Bytes
-    raise Error::Shutdown.new("Node is shut down") unless @running
-    raise Error::NotLeader.new(@leader_id) unless @role.leader?
-
-    ch = Channel(ClientResponse).new(1)
-    @inbox.send(ClientRequest.new(command, ch))
-    response = ch.receive
-    raise Error::NotLeader.new(response.leader_hint) unless response.success?
-    response.data
+  # Raises `Error::Timeout` if there is no result after *timeout*.
+  # Raises `Error::CommandTooLarge` for more than `MAX_COMMAND_SIZE` bytes.
+  def propose(command : Bytes, timeout : Time::Span? = nil) : Bytes
+    if command.size > MAX_COMMAND_SIZE
+      raise Error::CommandTooLarge.new("Command of #{command.size} bytes exceeds #{MAX_COMMAND_SIZE}")
+    end
+    channel = Channel(ClientResponse).new(1)
+    submit(ClientRequest.new(command, channel), channel, timeout)
   end
 
   # Performs a linearizable read by confirming leadership via a quorum round,
   # then applying the read command directly to the state machine.
   #
-  # Raises `Error::NotLeader` if this node is not the current leader.
-  # Raises `Error::Shutdown` if the node has been stopped.
-  def read(command : Bytes) : Bytes
-    raise Error::Shutdown.new("Node is shut down") unless @running
+  # The command is not replicated, so it must not change the state.
+  #
+  # Raises the same errors as `#propose`, and those of the state machine.
+  def read(command : Bytes, timeout : Time::Span? = nil) : Bytes
+    channel = Channel(ClientResponse).new(1)
+    submit(ClientRequest.new(Bytes.empty, channel, read: command), channel, timeout)
+  end
+
+  # Hands *request* to the event loop and waits for the answer.
+  private def submit(request : NodeMessage, channel : Channel(ClientResponse), time : Time::Span?) : Bytes
+    raise Error::Shutdown.new("Node is shut down", cause: @error) unless @running
     raise Error::NotLeader.new(@leader_id) unless @role.leader?
 
-    propose(Bytes.empty)
-    @state_machine.apply(command)
+    begin
+      @inbox.send(request)
+    rescue Channel::ClosedError
+      raise Error::Shutdown.new("Node is shut down", cause: @error)
+    end
+
+    if time
+      select
+      when response = channel.receive
+      when timeout(time)
+        raise Error::Timeout.new("No result after #{time}")
+      end
+    else
+      response = channel.receive
+    end
+    return response.data if response.success?
+    raise(response.error || Error::NotLeader.new(response.leader_hint))
   end
 
   # Adds a new voting peer to the cluster.
   #
-  # Appends a `Config` log entry with the updated peer list. The change
-  # is applied immediately on the leader and replicated to followers.
-  # Must be called on the leader node.
+  # Like all membership changes, this blocks until the change is committed.
+  # Changes are carried out one at a time, so concurrent calls wait for each
+  # other. Must be called on the leader node.
+  #
+  # The new peer counts toward the quorum immediately. Prefer `add_learner`
+  # followed by `promote_learner`, so that it can catch up first.
   #
   # Raises `Error::ConfigChange` if the peer already exists.
-  # Raises `Error::NotLeader` if this node is not the leader.
-  def add_peer(peer_id : String) : Nil
-    raise Error::Shutdown.new("Node is shut down") unless @running
-    raise Error::NotLeader.new(@leader_id) unless @role.leader?
-    raise Error::ConfigChange.new("Peer #{peer_id} already exists") if @voters.includes?(peer_id) || @learners.includes?(peer_id)
-
-    new_voters = @voters + [peer_id]
-    append_config_entry(new_voters, @learners)
-    notify_replicators
+  # Raises `Error::NotLeader` if this node is not the leader, or stops being the
+  # leader before the change is committed.
+  # Raises `Error::Timeout` if the change is not committed after *timeout*. It
+  # may still be committed later.
+  def add_peer(peer_id : String, timeout : Time::Span? = nil) : Nil
+    change_membership(:add_voter, peer_id, timeout)
   end
 
-  # Adds a new non-voting learner to the cluster.
+  # Adds a new non-voting learner to the cluster and blocks until the change is
+  # committed.
   #
   # The learner receives log replication and snapshots but does not
   # participate in elections or quorum. Use `promote_learner` to
   # convert to a voting member once caught up.
   #
   # Raises `Error::ConfigChange` if the peer already exists.
-  # Raises `Error::NotLeader` if this node is not the leader.
-  def add_learner(peer_id : String) : Nil
-    raise Error::Shutdown.new("Node is shut down") unless @running
-    raise Error::NotLeader.new(@leader_id) unless @role.leader?
-    raise Error::ConfigChange.new("Peer #{peer_id} already exists") if @voters.includes?(peer_id) || @learners.includes?(peer_id)
-
-    new_learners = @learners + [peer_id]
-    append_config_entry(@voters, new_learners)
-    notify_replicators
+  # Raises `Error::NotLeader` like `add_peer`.
+  def add_learner(peer_id : String, timeout : Time::Span? = nil) : Nil
+    change_membership(:add_learner, peer_id, timeout)
   end
 
-  # Promotes a learner to a voting member.
+  # Promotes a learner to a voting member and blocks until the change is
+  # committed.
   #
   # Raises `Error::ConfigChange` if the peer is not a learner.
-  # Raises `Error::NotLeader` if this node is not the leader.
-  def promote_learner(peer_id : String) : Nil
-    raise Error::Shutdown.new("Node is shut down") unless @running
-    raise Error::NotLeader.new(@leader_id) unless @role.leader?
-    raise Error::ConfigChange.new("Peer #{peer_id} is not a learner") unless @learners.includes?(peer_id)
-
-    new_voters = @voters + [peer_id]
-    new_learners = @learners.reject { |pid| pid == peer_id }
-    append_config_entry(new_voters, new_learners)
+  # Raises `Error::NotLeader` like `add_peer`.
+  def promote_learner(peer_id : String, timeout : Time::Span? = nil) : Nil
+    change_membership(:promote, peer_id, timeout)
   end
 
-  # Removes a peer (voter or learner) from the cluster.
+  # Removes a peer (voter or learner) from the cluster and blocks until the
+  # change is committed.
   #
-  # Appends a `Config` log entry with the updated peer list. Must be
-  # called on the leader node.
+  # The removed node is not told, so stop it afterwards. To remove the leader,
+  # stop it and call this on its successor.
   #
-  # Raises `Error::ConfigChange` if the peer does not exist.
-  # Raises `Error::NotLeader` if this node is not the leader.
-  def remove_peer(peer_id : String) : Nil
-    raise Error::Shutdown.new("Node is shut down") unless @running
-    raise Error::NotLeader.new(@leader_id) unless @role.leader?
-    unless @voters.includes?(peer_id) || @learners.includes?(peer_id)
-      raise Error::ConfigChange.new("Peer #{peer_id} not found")
-    end
+  # Raises `Error::ConfigChange` if the peer does not exist or is the leader.
+  # Raises `Error::NotLeader` like `add_peer`.
+  def remove_peer(peer_id : String, timeout : Time::Span? = nil) : Nil
+    change_membership(:remove, peer_id, timeout)
+  end
 
-    new_voters = @voters.reject { |pid| pid == peer_id }
-    new_learners = @learners.reject { |pid| pid == peer_id }
-    append_config_entry(new_voters, new_learners)
-    notify_replicators
+  private def change_membership(change : MembershipRequest::Change, peer_id : String, timeout : Time::Span?) : Nil
+    channel = Channel(ClientResponse).new(1)
+    submit(MembershipRequest.new(change, peer_id, channel), channel, timeout)
   end
 
   private def spawn_rpc_bridge : Nil
     spawn do
-      while @running
-        begin
-          msg = @rpc_inbox.receive
-          @inbox.send(msg) if @running
-        rescue Channel::ClosedError
-          break
-        end
-      end
+      loop { @inbox.send(@rpc_inbox.receive) }
+    rescue Channel::ClosedError
     end
   end
 
   private def spawn_event_loop : Nil
     spawn(name: "raft-node-#{@id}") do
-      while @running
-        begin
-          msg = @inbox.receive
-        rescue Channel::ClosedError
-          break
+      @loop_fiber = Fiber.current
+      begin
+        until @stopping
+          process_next(@inbox.receive)
         end
-
-        unless msg.is_a?(ClientRequest)
-          handle_message(msg)
-          next
-        end
-
-        # Drain all queued ClientRequests into a batch. Non-client messages
-        # (RPC envelopes, timer ticks) are deferred and processed first so
-        # that a concurrent step-down causes the whole batch to be rejected
-        # rather than appended under a stale term.
-        @batch_buf.clear
-        @deferred_buf.clear
-        @batch_buf << msg
-        loop do
-          select
-          when next_msg = @inbox.receive
-            if next_msg.is_a?(ClientRequest)
-              @batch_buf << next_msg
-            else
-              @deferred_buf << next_msg
-            end
-          else
-            break
-          end
-        end
-        @deferred_buf.each { |deferred_msg| handle_message(deferred_msg) }
-        handle_client_request_batch(@batch_buf)
+      rescue ex
+        fail(ex)
       end
+      shut_down
+    end
+  end
+
+  private def process_next(msg : NodeMessage) : Nil
+    return handle_message(msg) unless msg.is_a?(ClientRequest)
+
+    # Drain all queued ClientRequests into a batch. Non-client messages
+    # (RPC envelopes, timer ticks) are deferred and processed first so
+    # that a concurrent step-down causes the whole batch to be rejected
+    # rather than appended under a stale term.
+    @deferred_buf.clear
+    @batch_buf << msg
+    loop do
+      select
+      when next_msg = @inbox.receive
+        if next_msg.is_a?(ClientRequest)
+          @batch_buf << next_msg
+        else
+          @deferred_buf << next_msg
+        end
+      else
+        break
+      end
+    end
+    @deferred_buf.each { |deferred_msg| handle_message(deferred_msg) }
+    handle_client_request_batch(@batch_buf)
+    @batch_buf.clear
+  end
+
+  # Makes the node stop because of *ex*. It must not carry on: the state machine
+  # or the log may have done only half of the work.
+  private def fail(ex : Exception) : Nil
+    return if @error || @stopping
+    @error = ex
+    @running = false
+    LOGGER.error(exception: ex) { "Node #{@id} failed and stops" }
+    return if Fiber.current == @loop_fiber
+    request_stop
+  end
+
+  private def request_stop : Nil
+    @inbox.send(StopRequest.new)
+  rescue Channel::ClosedError
+    # stopped already
+  end
+
+  # The end of the event loop, whether by `#stop` or a failure.
+  private def shut_down : Nil
+    @stopping = true
+    @running = false
+    @rtt_monitor.try(&.stop)
+    stop_replicators
+    cancel_heartbeat_timer
+    cancel_election_timer
+    @role = Role::Follower
+    @metrics.role = "follower"
+    @leader_id = nil
+    reject_pending_requests(Error::Shutdown.new("Node is shut down", cause: @error))
+
+    begin
+      snapshot unless @error
+    rescue ex
+      @error = ex
+      LOGGER.error(exception: ex) { "Node #{@id} could not take the final snapshot" }
+    end
+    @transport.stop
+    @rpc_inbox.close
+    @inbox.close
+    reject_unprocessed_requests
+    LOGGER.info { "Node #{@id} stopped" }
+  ensure
+    @stopped.close
+  end
+
+  # Answers the requests that never made it into `@pending_requests`.
+  private def reject_unprocessed_requests : Nil
+    @batch_buf.each { |req| reject_unprocessed(req.response_channel) }
+    @batch_buf.clear
+    while msg = @inbox.receive?
+      case msg
+      when ClientRequest, MembershipRequest
+        reject_unprocessed(msg.response_channel)
+      when SnapshotRequest
+        msg.done.close # `#shut_down` has just taken one
+      end
+    end
+  end
+
+  private def reject_unprocessed(channel : Channel(ClientResponse)) : Nil
+    error = Error::Shutdown.new("Node is shut down", cause: @error)
+    select
+    when channel.send(ClientResponse.new(success: false, data: Bytes.empty, error: error))
+    else # already answered
     end
   end
 
@@ -343,9 +458,25 @@ class Raft::Node
       dispatch_rpc(msg.from, rpc)
     when ClientRequest
       handle_client_request_batch([msg])
+    when MembershipRequest
+      @membership_requests << msg
+      @role.leader? ? process_membership_changes : reject_pending_requests
     when TimerTick
       handle_timer(msg)
+    when SnapshotRequest
+      handle_snapshot_request(msg)
+    when StopRequest
+      @stopping = true
     end
+  end
+
+  private def handle_snapshot_request(request : SnapshotRequest) : Nil
+    take_snapshot(compact_to: @last_applied)
+  rescue ex
+    fail(ex)
+    @stopping = true
+  ensure
+    request.done.close
   end
 
   private def dispatch_rpc(from : String, msg : RPC::Message) : Nil
@@ -378,9 +509,9 @@ class Raft::Node
     @current_term = new_term
     @voted_for = nil
     @leader_id = nil
+    @pre_vote_active = false
     become_follower unless @role.follower?
     persist_state
-    @metrics.term = @current_term
   end
 
   private def become_follower : Nil
@@ -396,6 +527,7 @@ class Raft::Node
   end
 
   private def persist_state : Nil
+    @metrics.term = @current_term
     @log.save_metadata(Raft::Log::Metadata.new(
       current_term: @current_term,
       voted_for: @voted_for,
@@ -403,6 +535,7 @@ class Raft::Node
   end
 
   private def apply_committed_entries : Nil
+    @metrics.commit_index = @commit_index
     return if @last_applied >= @commit_index
 
     @apply_buf_indices.clear
@@ -419,24 +552,24 @@ class Raft::Node
         resolve_pending(entry.index, Bytes.empty) if @role.leader?
       elsif entry.entry_type.config?
         flush_apply_batch
-        voters, learners = decode_config(entry.data)
-        apply_config(voters, learners) unless @role.leader? # leader already applied on propose
+        resolve_pending(entry.index, Bytes.empty) if @role.leader?
       end
     end
 
     flush_apply_batch
 
     # Auto-snapshot when threshold is exceeded.
-    # On the leader, compact only up to min(match_index) so we don't remove
-    # entries that live peers still need — avoiding unnecessary snapshot sends.
+    # The leader keeps the entries that some peer has not replicated yet, to
+    # avoid having to send that peer the whole snapshot.
     threshold = @config.snapshot_threshold
     if threshold > 0 && (@last_applied - @last_snapshot_index) >= threshold.to_u64
+      compact_to = @last_applied
       if @role.leader? && !@match_index.empty?
-        safe_index = @match_index.values.min
-        snapshot_at(safe_index) if safe_index > @last_snapshot_index
-      else
-        snapshot
+        limit = threshold.to_u64 * MAX_RETAINED_SNAPSHOTS
+        oldest = @last_applied > limit ? @last_applied - limit : 0_u64
+        compact_to = @match_index.values.min.clamp(oldest, @last_applied)
       end
+      take_snapshot(compact_to)
     end
   end
 
@@ -461,67 +594,6 @@ class Raft::Node
     end
   end
 
-  private def apply_config(new_voters : Array(String), new_learners : Array(String)) : Nil
-    @voters = new_voters
-    @learners = new_learners
-    LOGGER.info { "Node #{@id} config updated: voters=#{@voters} learners=#{@learners}" }
-    update_replicators_for_config if @role.leader?
-  end
-
-  private def append_config_entry(new_voters : Array(String), new_learners : Array(String)) : Nil
-    data = encode_config(new_voters, new_learners)
-    entry = Raft::Log::Entry.new(
-      index: @log.last_index + 1,
-      term: @current_term,
-      entry_type: Raft::Log::EntryType::Config,
-      data: data,
-    )
-    @log.append(entry)
-    apply_config(new_voters, new_learners)
-  end
-
-  private def encode_config(voters : Array(String), learners : Array(String)) : Bytes
-    io = IO::Memory.new
-    io.write_byte(1_u8) # version 1: voters + learners
-    encode_string_list(io, voters)
-    encode_string_list(io, learners)
-    io.to_slice
-  end
-
-  private def decode_config(data : Bytes) : {Array(String), Array(String)}
-    io = IO::Memory.new(data, writeable: false)
-    first_byte = io.read_byte || 0_u8
-    if first_byte == 1_u8
-      # Version 1: voters + learners
-      voters = decode_string_list(io)
-      learners = decode_string_list(io)
-      {voters, learners}
-    else
-      # Legacy format (version 0): first_byte is part of u32 count, all entries are voters
-      io.pos = 0
-      voters = decode_string_list(io)
-      {voters, [] of String}
-    end
-  end
-
-  private def encode_string_list(io : IO, list : Array(String)) : Nil
-    io.write_bytes(list.size.to_u32, IO::ByteFormat::BigEndian)
-    list.each do |str|
-      io.write_bytes(str.bytesize.to_u16, IO::ByteFormat::BigEndian)
-      io.write(str.to_slice)
-    end
-  end
-
-  private def decode_string_list(io : IO) : Array(String)
-    count = io.read_bytes(UInt32, IO::ByteFormat::BigEndian)
-    Array(String).new(count.to_i) do
-      len = io.read_bytes(UInt16, IO::ByteFormat::BigEndian)
-      buf = Bytes.new(len)
-      io.read_fully(buf) if len > 0
-      String.new(buf)
-    end
-  end
-
   private def reset_election_timer : Nil
     @election_epoch += 1
     epoch = @election_epoch
@@ -542,10 +614,11 @@ class Raft::Node
     case tick.kind
     when .election?
       return unless tick.epoch == @election_epoch
-      # Learners must not participate in elections
-      start_pre_vote if (@role.follower? || @role.candidate?) && !@learners.includes?(@id)
+      # Learners and removed nodes must not participate in elections
+      start_pre_vote if !@role.leader? && @voter
     when .heartbeat?
-      notify_replicators if @role.leader?
+      return unless @role.leader? && tick.epoch == @heartbeat_epoch
+      check_quorum
     end
   end
 end

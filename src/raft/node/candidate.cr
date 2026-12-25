@@ -3,6 +3,7 @@ module Raft::Node::Candidate
   private def start_pre_vote : Nil
     @pre_votes_received = Set(String).new
     @pre_votes_received << @id # count self
+    @pre_vote_active = true
 
     reset_election_timer
 
@@ -19,11 +20,14 @@ module Raft::Node::Candidate
   end
 
   private def handle_pre_vote_response(from : String, msg : RPC::PreVoteResponse) : Nil
-    return unless @role.follower? || @role.candidate?
-
     if msg.vote_granted?
+      # The round may be over: won already, or a leader showed up
+      return unless @pre_vote_active && @voters.includes?(from)
       @pre_votes_received << from
       check_pre_vote_won
+    elsif msg.term > @current_term
+      # Without catching up, every further pre-vote would be refused as well
+      step_down(msg.term)
     end
   end
 
@@ -34,8 +38,10 @@ module Raft::Node::Candidate
   end
 
   private def start_election : Nil
+    @pre_vote_active = false
     @role = Role::Candidate
-    @current_term += 1
+    @metrics.role = "candidate"
+    @current_term = next_election_term
     @voted_for = @id
     @leader_id = nil
     persist_state
@@ -60,11 +66,21 @@ module Raft::Node::Candidate
     check_election_won
   end
 
+  # In active-passive mode both nodes can win without the vote of the other. They
+  # take turns with the terms, as entries with the same index and term are
+  # considered to be the same.
+  private def next_election_term : UInt64
+    term = @current_term + 1
+    return term unless @config.active_passive? && @voters.size == 1
+    turn = @id < @voters.first ? 1 : 0
+    term % 2 == turn ? term : term + 1
+  end
+
   private def handle_request_vote_response(from : String, msg : RPC::RequestVoteResponse) : Nil
     return unless @role.candidate?
     return unless msg.term == @current_term
 
-    if msg.vote_granted?
+    if msg.vote_granted? && @voters.includes?(from)
       @votes_received << from
       check_election_won
     end

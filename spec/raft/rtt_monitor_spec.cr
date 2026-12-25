@@ -1,6 +1,55 @@
 require "../spec_helper"
 
+# Answers pings after *delay*.
+private class SlowTransport < Raft::Transport
+  getter updates = [] of Raft::RPC::ConfigUpdate
+  property monitor : Raft::RTTMonitor?
+
+  def initialize(@delay : Time::Span)
+  end
+
+  def start(inbox : Channel(Raft::RPC::Envelope)) : Nil
+  end
+
+  def stop : Nil
+  end
+
+  def send(peer_id : String, message : Raft::RPC::Message) : Nil
+    case message
+    when Raft::RPC::ConfigUpdate then @updates << message
+    when Raft::RPC::Ping
+      spawn do
+        sleep @delay
+        @monitor.try(&.record_pong(peer_id, message.sequence))
+      end
+    end
+  end
+end
+
 describe Raft::RTTMonitor do
+  {
+    {1.millisecond, 50, 150, 300}, # the configured values are lower limits
+    {100.milliseconds, 150, 1000, 2000},
+  }.each do |delay, heartbeat, election_min, election_max|
+    it "tunes the shared config for an RTT of #{delay}" do
+      config = Raft::Config.new(rtt_tuning: true, rtt_probe_interval: 0)
+      transport = SlowTransport.new(delay)
+      monitor = Raft::RTTMonitor.new("a", transport, config, -> { true })
+      transport.monitor = monitor
+      monitor.start([] of String)
+      monitor.peers = ["b"]
+      wait_until(3000) { !transport.updates.empty? }.should be_true
+      monitor.stop
+
+      # A real delay is never shorter, but can be much longer on a slow machine
+      config.heartbeat_interval.should be >= heartbeat
+      config.election_timeout_min.should be >= election_min
+      config.election_timeout_max.should be >= election_max
+      config.election_timeout_max.should be_close(config.election_timeout_min * 2, 1)
+      transport.updates.last.election_timeout_max.should eq(config.election_timeout_max)
+    end
+  end
+
   it "measures RTT via Ping/Pong in a live cluster" do
     Raft::Transport::InMemory.reset
     config = Raft::Config.new(

@@ -16,9 +16,10 @@ within the consensus core — all state mutations happen on one fiber.
                 └──────────────────────┘
 ```
 
-Messages arrive from three sources:
+Messages arrive from four sources:
 - **RPC::Envelope** — from the transport, tagged with sender node ID
 - **ClientRequest** — from `Node#propose`, carrying a response channel
+- **MembershipRequest** — from `Node#add_peer` and similar, carrying a response channel
 - **TimerTick** — from epoch-gated timer fibers
 
 The event loop is a simple receive-and-dispatch loop. The node fiber is the
@@ -77,14 +78,10 @@ Each replicator uses three signals:
 
 - **Notify** — The leader calls `Replicator#notify` (non-blocking) when new
   entries are appended. The replicator wakes and sends the next pipelined batch.
-- **Ack** — The leader calls `Replicator#ack(success)` after processing an
-  `AppendEntriesResponse` that advances `match_index` (real entries replicated)
-  or returns a failure. This allows the replicator to immediately send the next
-  batch without waiting for the heartbeat timeout. Heartbeat responses (where
-  `match_index` does not change) do not produce an ack; heartbeats are
-  fire-and-forget and are not counted in `@inflight`.
-- **Heartbeat timeout** — If neither notify nor ack arrives within the heartbeat
-  interval, the replicator sends an empty `AppendEntries` to maintain authority.
+- **Ack** — The leader calls `Replicator#ack(success)` after processing a
+  response that confirms new entries or a rejection. This allows the replicator
+  to send the next batch right away.
+- **Timeout** — Wakes the replicator when the next heartbeat is due.
 
 ### Pipelined send cursor
 
@@ -96,20 +93,60 @@ Each replicator maintains two positions for its peer:
 | `@pipeline_next_index` | Replicator fiber | Optimistic send cursor. May run ahead by up to `max_inflight_rpcs × max_entries_per_rpc` entries. |
 
 The replicator sends up to `Config#max_inflight_rpcs` (default: 2) batches
-before waiting. Each ack decrements `@inflight`; a failure ack resets
-`@pipeline_next_index` to `@next_index[@peer_id]` and clears `@inflight`.
-Subsequent stale failure acks from pipelined batches that also failed are
-clamped by `{@inflight - 1, 0}.max` and have no further effect.
+before waiting. It remembers the last index of each batch, and a batch is done
+once `@next_index[@peer_id]` has moved past it. If a follower rejects a batch,
+it reports the end of its log, and the replicator continues from there.
 
-Heartbeats (empty `AppendEntries`) are sent only when `@inflight == 0` and
-`@pipeline_next_index > @log.last_index` (nothing to pipeline). They are
-always anchored to the confirmed `@next_index` rather than the optimistic cursor.
-Heartbeat responses do not trigger `Replicator#ack` — they carry no new
-`match_index` information and are not part of the pipeline window.
+Any message can get lost. If nothing is confirmed for `election_timeout_max`,
+the replicator starts over from the confirmed position.
 
-When a follower is too far behind (behind the snapshot index), the replicator
-sends the snapshot in chunks via `InstallSnapshot` instead of `AppendEntries`,
-and resets both cursors to `snap_index + 1`.
+A heartbeat (empty `AppendEntries`) is sent whenever nothing else was sent for a
+heartbeat interval, even with batches in flight, because those may be lost. An
+idle replicator also sends one right away to announce newly committed entries.
+Heartbeats are always anchored to the confirmed `@next_index` rather than the
+optimistic cursor.
+
+When a follower is too far behind (it needs entries that are already compacted), the replicator
+sends the snapshot in chunks via `InstallSnapshot` and only heartbeats until the
+follower confirms the installation. The follower ignores a snapshot with missing
+chunks, and the leader sends it again after a timeout.
+
+## Membership Changes
+
+`add_peer`, `add_learner`, `promote_learner` and `remove_peer` queue a
+`MembershipRequest` and block until the change is committed. The event loop
+appends the next change only when the previous one is committed, because two
+overlapping changes could produce two disjoint majorities.
+
+A `Config` entry lists all voters, including the leader. Every node uses the
+latest membership in its log, committed or not, and returns to the previous one
+if the entry gets truncated. Snapshots start with the membership, so it survives
+compaction and overrides the `peers` given to `Node.new`.
+
+## Leadership Without a Majority
+
+On each heartbeat tick the leader checks when it last heard from each voter. If a
+majority has been silent for twice `election_timeout_max`, it steps down and answers all
+waiting proposals with `Error::NotLeader`. If the leader itself was too busy to
+process ticks, it skips the check once, because the responses are still queued.
+
+## TCP Sending
+
+`Transport#send` is called from the event loop and never blocks. The TCP transport
+has one fiber per peer that owns the outbound connection, fed by a queue of 256
+frames. `send` drops the message if the queue is full. The replicators send
+snapshot chunks with `Transport#deliver`, which waits for room instead.
+
+## Shutdown and Failures
+
+`Node#stop` asks the event loop to finish and waits for it. The loop answers all
+requests that are still waiting with `Error::Shutdown`, takes the final snapshot
+and stops the transport.
+
+An exception in the event loop or a replicator, e.g. from the state machine or a
+full disk, takes the same path without the snapshot, because the state may be
+inconsistent. The node then reports `running? == false` and the exception as
+`error`, and the other nodes elect a new leader.
 
 ## Client-Request Batching
 
@@ -151,4 +188,5 @@ as the commit index advances in `apply_committed_entries`.
 | `max_inflight_rpcs` | 2 | Pipeline depth per replicator. Increase to 4–8 on high-RTT networks to overlap more network round-trips. |
 | `max_entries_per_rpc` | 100 | Max log entries per `AppendEntries` RPC. Increase for larger batches or high-throughput write workloads. |
 | `heartbeat_interval` | 50 ms | Sets the replication floor latency and the leader authority timeout. Lower values reduce commit latency but increase steady-state traffic. |
+| `election_timeout_min`, `election_timeout_max` | 150 ms, 300 ms | Must be well above the network round-trip time. With `Log::File` a slow `fsync` does not stop heartbeats, as it runs on its own thread, but it delays votes and commits. If a majority cannot write for twice the maximum, the leader steps down. This needs Crystal 1.22 or newer, or `-Dexecution_context`; otherwise the timeouts must also be well above the slowest `fsync`. |
 | `snapshot_threshold` | 1000 | Log entries between auto-snapshots. Lower values reduce replay time on restart; higher values reduce compaction overhead during normal operation. |

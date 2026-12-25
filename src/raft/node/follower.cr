@@ -6,28 +6,87 @@ module Raft::Node::Follower
       return
     end
 
-    @leader_id = msg.leader_id
-    become_follower unless @role.follower?
-    reset_election_timer
+    follow(msg.leader_id)
 
-    if msg.prev_log_index > 0_u64
+    check_same_history(msg)
+
+    # Entries before `first_index` are compacted, hence committed, and so are
+    # guaranteed to match the leader's.
+    if msg.prev_log_index > 0_u64 && msg.prev_log_index >= @log.first_index - 1
       prev_term = @log.term_at(msg.prev_log_index)
       if prev_term.nil? || prev_term != msg.prev_log_term
-        send_append_response(msg.leader_id, false, 0_u64)
+        # Tell the leader where to continue, instead of having it step back one
+        # entry per round trip
+        send_append_response(msg.leader_id, false, Math.min(@log.last_index, msg.prev_log_index - 1))
         return
       end
     end
 
-    @log.append(msg.entries) unless msg.entries.empty?
+    append_from_leader(msg.entries) unless msg.entries.empty?
 
-    if msg.leader_commit > @commit_index
-      last_new = msg.entries.empty? ? msg.prev_log_index : msg.entries.last.index
-      @commit_index = Math.min(msg.leader_commit, last_new)
+    # Only entries up to `match` are known to be the same as the leader's
+    match = msg.entries.empty? ? msg.prev_log_index : msg.entries.last.index
+    commit = Math.min(msg.leader_commit, match)
+    if commit > @commit_index
+      @commit_index = commit
       apply_committed_entries
     end
 
-    match = msg.entries.empty? ? msg.prev_log_index : msg.entries.last.index
     send_append_response(msg.leader_id, true, match)
+  end
+
+  # Accepts *leader_id* as the leader of the current term.
+  private def follow(leader_id : String) : Nil
+    @leader_id = leader_id
+    @pre_vote_active = false
+    become_follower unless @role.follower?
+    reset_election_timer
+  end
+
+  private def append_from_leader(entries : Array(Log::Entry)) : Nil
+    conflict = entries.find do |entry|
+      next if entry.index < @log.first_index
+      term = @log.term_at(entry.index)
+      term && term != entry.term
+    end
+    rollback_memberships(conflict.index) if conflict
+    @log.append(entries)
+    undo_applied(conflict.index) if conflict && conflict.index <= @last_applied
+    adopt_memberships(entries)
+  end
+
+  # Rebuilds the state without the entries from *index* on, which another leader
+  # has replaced.
+  #
+  # Only happens in active-passive mode, where both nodes can commit entries
+  # while they do not reach each other.
+  private def undo_applied(index : UInt64) : Nil
+    LOGGER.warn { "Node #{@id} drops its applied entries #{index} to #{@last_applied}, as another leader replaced them" }
+    raise_diverged if @last_snapshot_index >= index
+
+    if snapshot = @log.load_snapshot
+      @state_machine.restore(IO::Memory.new(state_of_snapshot(snapshot[2])))
+    else
+      @state_machine.restore(IO::Memory.new(@initial_state))
+    end
+    @last_applied = @last_snapshot_index
+    @commit_index = index - 1
+    apply_committed_entries
+  end
+
+  # Compacted entries are committed, so all nodes have the same. In
+  # active-passive mode this can be wrong, and must not stay unnoticed.
+  private def check_same_history(msg : RPC::AppendEntries) : Nil
+    return unless @config.active_passive?
+    base = @log.first_index - 1
+    return if base == 0
+    term = msg.prev_log_index == base ? msg.prev_log_term : msg.entries.find(&.index.==(base)).try(&.term)
+    raise_diverged if term && term != @log.term_at(base)
+  end
+
+  private def raise_diverged : NoReturn
+    raise Error::LogCorrupted.new("The snapshot of node #{@id} contains entries that another leader has replaced. " \
+                                  "Delete the data of this node and start it again")
   end
 
   private def handle_request_vote(msg : RPC::RequestVote) : Nil
@@ -62,45 +121,67 @@ module Raft::Node::Follower
     ))
   end
 
+  # Collects the chunks of a snapshot and installs it when complete.
+  #
+  # Only a complete snapshot is acknowledged with its index. If a chunk gets
+  # lost, the rest is ignored and the leader starts over after a timeout. The
+  # other responses carry index 0 and just show the leader that we are alive.
   private def handle_install_snapshot(msg : RPC::InstallSnapshot) : Nil
     if msg.term < @current_term
-      @transport.send(msg.leader_id, RPC::InstallSnapshotResponse.new(
-        term: @current_term, last_included_index: msg.last_included_index))
+      send_snapshot_response(msg.leader_id, 0_u64)
       return
     end
 
-    @leader_id = msg.leader_id
-    reset_election_timer
+    follow(msg.leader_id)
 
-    # Skip if we already have this or a newer snapshot applied
-    if msg.last_included_index <= @last_applied
-      @transport.send(msg.leader_id, RPC::InstallSnapshotResponse.new(
-        term: @current_term, last_included_index: msg.last_included_index))
+    # Skip if we already have this or a newer snapshot applied. In
+    # active-passive mode the applied entries can differ from the leader's.
+    diverged = msg.last_included_index >= @log.first_index && msg.last_included_index <= @last_applied &&
+               @log.term_at(msg.last_included_index) != msg.last_included_term
+    if msg.last_included_index <= @last_applied && !diverged
+      send_snapshot_response(msg.leader_id, msg.last_included_index)
       return
     end
 
-    # Multi-chunk snapshot support
+    source = {msg.term, msg.last_included_index}
     if msg.offset == 0_u64
       @snapshot_buffer = IO::Memory.new
+      @snapshot_source = source
     end
 
-    if buffer = @snapshot_buffer
+    buffer = @snapshot_buffer
+    complete = false
+    if buffer && @snapshot_source == source && msg.offset == buffer.size
       buffer.write(msg.data)
-
-      if msg.done?
-        snapshot_data = buffer.to_slice.dup
-        @snapshot_buffer = nil
-        @state_machine.restore(IO::Memory.new(snapshot_data))
-        @log.save_snapshot(msg.last_included_index, msg.last_included_term, snapshot_data)
-        @last_applied = msg.last_included_index
-        @commit_index = msg.last_included_index if msg.last_included_index > @commit_index
-        @metrics.snapshots_installed += 1
-        LOGGER.info { "Node #{@id} installed snapshot (index=#{msg.last_included_index})" }
-      end
+      complete = msg.done?
+    end
+    unless buffer && complete
+      send_snapshot_response(msg.leader_id, 0_u64)
+      return
     end
 
-    @transport.send(msg.leader_id, RPC::InstallSnapshotResponse.new(
-      term: @current_term, last_included_index: msg.last_included_index))
+    @snapshot_buffer = nil
+    install_snapshot(msg.last_included_index, msg.last_included_term, buffer.to_slice)
+    send_snapshot_response(msg.leader_id, msg.last_included_index)
+  end
+
+  private def install_snapshot(index : UInt64, term : UInt64, data : Bytes) : Nil
+    @log.save_snapshot(index, term, data)
+    # If the log diverged from the snapshot, its later entries are gone
+    rollback_memberships(index + 1) if @log.last_index == index
+    restore_snapshot(index, data)
+    apply_membership
+    @last_applied = index
+    @last_snapshot_index = index
+    # Everything after the snapshot was dropped if the log had diverged
+    @commit_index = index if index > @commit_index || @log.last_index == index
+    @metrics.commit_index = @commit_index
+    @metrics.snapshots_installed += 1
+    LOGGER.info { "Node #{@id} installed snapshot (index=#{index})" }
+  end
+
+  private def send_snapshot_response(leader_id : String, index : UInt64) : Nil
+    @transport.send(leader_id, RPC::InstallSnapshotResponse.new(term: @current_term, last_included_index: index))
   end
 
   private def log_up_to_date?(candidate_term : UInt64, candidate_index : UInt64) : Bool

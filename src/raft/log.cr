@@ -21,7 +21,9 @@ abstract class Raft::Log
   #
   # If an existing entry at the same index has a different term, all entries
   # from that index onward are truncated before appending. An entry with
-  # matching index and term is skipped (idempotent).
+  # matching index and term is skipped (idempotent), as is an entry that has
+  # already been compacted. Raises `Error::LogCorrupted` if the entry would
+  # leave a gap after `last_index`.
   abstract def append(entry : Entry) : Nil
 
   # Appends multiple entries to the log with conflict detection.
@@ -35,16 +37,25 @@ abstract class Raft::Log
   # Returns the entry at the given 1-based *index*, or `nil` if not present.
   abstract def get(index : UInt64) : Entry?
 
-  # Returns the index of the last entry, or `0` if the log is empty.
+  # Returns the index of the first entry that has not been compacted. For a log
+  # without entries this is the index the next entry will get.
+  abstract def first_index : UInt64
+
+  # Returns the index of the last entry. If every entry has been compacted this
+  # is the index of the last compacted one, and `0` if there never was an entry.
   abstract def last_index : UInt64
 
-  # Returns the term of the last entry, or `0` if the log is empty.
+  # Returns the term of the entry at `last_index`, or `0` if there never was one.
   abstract def last_term : UInt64
 
   # Returns the term of the entry at *index*, or `nil` if not present.
+  #
+  # The term of the last compacted entry (`first_index - 1`) stays available, so
+  # the consistency check of `AppendEntries` works right after a snapshot.
   abstract def term_at(index : UInt64) : UInt64?
 
-  # Removes all entries at *index* and beyond (inclusive).
+  # Removes all entries at *index* and beyond (inclusive). Compacted entries
+  # are not affected.
   abstract def truncate_from(index : UInt64) : Nil
 
   # Returns entries in the inclusive range [*from*, *to*].
@@ -60,10 +71,16 @@ abstract class Raft::Log
   # Loads the persisted metadata, or returns defaults (term 0, no vote).
   abstract def load_metadata : Metadata
 
-  # Saves a snapshot and compacts the log up to *last_index*.
+  # Saves a snapshot of the state after applying the entry at *last_index*, and
+  # compacts the log.
   #
-  # All entries with index <= *last_index* are removed from the log.
-  abstract def save_snapshot(last_index : UInt64, last_term : UInt64, data : Bytes) : Nil
+  # Entries with index <= *compact_to* are removed. Pass a *compact_to* lower
+  # than *last_index* to keep entries that lagging peers still need. If the log
+  # does not contain the entry *last_index* with *last_term*, it is replaced
+  # entirely by the snapshot. A snapshot older than the compacted part of the
+  # log is ignored.
+  abstract def save_snapshot(last_index : UInt64, last_term : UInt64, data : Bytes,
+                             compact_to : UInt64 = last_index) : Nil
 
   # Loads the most recent snapshot, or returns `nil` if none exists.
   #
@@ -72,4 +89,9 @@ abstract class Raft::Log
 
   # Releases any resources held by the log (e.g., file handles).
   abstract def close : Nil
+
+  private def check_contiguous(entry : Entry) : Nil
+    return if entry.index == last_index + 1
+    raise Error::LogCorrupted.new("Cannot append entry #{entry.index} after #{last_index}")
+  end
 end

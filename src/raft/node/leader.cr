@@ -3,19 +3,17 @@ module Raft::Node::Leader
   private def become_leader_role : Nil
     @role = Role::Leader
     @leader_id = @id
+    # A round can be open if the votes took longer than the election timeout
+    @pre_vote_active = false
     cancel_election_timer
 
-    next_idx = @log.last_index + 1
     @next_index = Hash(String, UInt64).new
     @match_index = Hash(String, UInt64).new
-    all_peers = @voters + @learners
-    all_peers.each do |peer|
-      @next_index[peer] = next_idx
-      @match_index[peer] = 0_u64
-    end
-
+    @last_contact.clear
+    @quorum_lost_at = nil
+    update_replicators
     append_noop_entry
-    start_replicators
+    notify_replicators
     start_heartbeat_timer
     @metrics.role = "leader"
   end
@@ -55,7 +53,7 @@ module Raft::Node::Leader
 
     @log.append(entries)
     entries.each_with_index do |entry, i|
-      @pending_requests << PendingRequest.new(entry.index, reqs[i].response_channel)
+      @pending_requests << PendingRequest.new(entry.index, reqs[i].response_channel, reqs[i].read)
     end
     advance_commit_index
     notify_replicators
@@ -66,19 +64,33 @@ module Raft::Node::Leader
   end
 
   private def handle_append_entries_response(from : String, msg : RPC::AppendEntriesResponse) : Nil
-    return unless @role.leader?
+    # A response from an earlier term says nothing about the current log
+    return unless @role.leader? && msg.term == @current_term
+    replicator = @replicators[from]?
+    return unless replicator
+    @last_contact[from] = Time.instant
 
     if msg.success?
-      if msg.match_index > (@match_index[from]? || 0_u64)
-        @match_index[from] = msg.match_index
-        @next_index[from] = msg.match_index + 1
-        advance_commit_index
-        @replicators[from]?.try(&.ack(true))
-      end
+      confirm_replicated(from, replicator, msg.match_index)
     else
-      current = @next_index[from]? || 1_u64
-      @next_index[from] = Math.max(1_u64, current - 1)
-      @replicators[from]?.try(&.ack(false))
+      # The follower hints at the last entry that can match. The next index may
+      # even fall below the confirmed one, if the follower lost its log.
+      current = @next_index[from]
+      @next_index[from] = Math.max(1_u64, Math.min(current - 1, msg.match_index + 1))
+      replicator.next_index = @next_index[from]
+      replicator.ack(false)
+    end
+  end
+
+  private def confirm_replicated(peer : String, replicator : Replicator, index : UInt64) : Nil
+    if index >= @next_index[peer]
+      @next_index[peer] = index + 1
+      replicator.next_index = index + 1
+      replicator.ack(true)
+    end
+    if index > @match_index[peer]
+      @match_index[peer] = index
+      advance_commit_index
     end
   end
 
@@ -97,21 +109,17 @@ module Raft::Node::Leader
 
     if new_commit > @commit_index && @log.term_at(new_commit) == @current_term
       @commit_index = new_commit
-      @metrics.commit_index = @commit_index
       apply_committed_entries
+      process_membership_changes
     end
   end
 
   private def handle_install_snapshot_response(from : String, msg : RPC::InstallSnapshotResponse) : Nil
-    return unless @role.leader?
-    return if msg.last_included_index == 0_u64
-
-    if msg.last_included_index > (@match_index[from]? || 0_u64)
-      @match_index[from] = msg.last_included_index
-      @next_index[from] = msg.last_included_index + 1
-      advance_commit_index
-      @replicators[from]?.try(&.ack(true))
-    end
+    return unless @role.leader? && msg.term == @current_term
+    return unless replicator = @replicators[from]?
+    @last_contact[from] = Time.instant
+    return if msg.last_included_index == 0_u64 # not complete yet
+    confirm_replicated(from, replicator, msg.last_included_index)
   end
 
   private def resolve_pending(index : UInt64, result : Bytes) : Nil
@@ -120,34 +128,54 @@ module Raft::Node::Leader
       @pending_requests.shift
       if req.index == index
         @metrics.proposals_committed += 1
-        req.channel.send(ClientResponse.new(success: true, data: result))
+        req.channel.send(committed_response(req, result))
       else
         req.channel.send(ClientResponse.new(success: false, data: Bytes.empty, leader_hint: @leader_id))
       end
     end
   end
 
-  private def reject_pending_requests : Nil
-    while req = @pending_requests.shift?
-      req.channel.send(ClientResponse.new(success: false, data: Bytes.empty, leader_hint: @leader_id))
+  # An exception from a read is the caller's problem, as it leaves the state alone.
+  private def committed_response(req : PendingRequest, result : Bytes) : ClientResponse
+    if read = req.read
+      result = @state_machine.apply(read)
     end
+    ClientResponse.new(success: true, data: result)
+  rescue ex
+    ClientResponse.new(success: false, data: Bytes.empty, error: ex)
   end
 
-  private def start_replicators : Nil
-    (@voters + @learners).each do |peer|
-      next if @replicators.has_key?(peer)
-      replicator = Replicator.new(
-        peer_id: peer,
-        node_id: @id,
-        transport: @transport,
-        log: @log,
-        current_term: @current_term,
-        next_index: @next_index,
-        commit_index: pointerof(@commit_index),
-        config: @config,
-      )
-      @replicators[peer] = replicator
-      replicator.start
+  # Steps down if a majority has been silent for two election timeouts, so that
+  # a short stall of the peers, e.g. a slow disk, is no reason. Otherwise
+  # a partitioned leader would keep its clients waiting, while the majority may
+  # have elected another one.
+  private def check_quorum : Nil
+    now = Time.instant
+    limit = (2 * @config.election_timeout_max).milliseconds
+    active = 1 + @voters.count { |voter| (contact = @last_contact[voter]?) && now - contact <= limit }
+    if active >= quorum_size
+      @quorum_lost_at = nil
+      return
+    end
+
+    # If this node itself was busy, the responses may only arrive now
+    lost_at = @quorum_lost_at ||= now
+    return if now - lost_at < @config.election_timeout_min.milliseconds
+
+    LOGGER.warn { "Node #{@id} lost contact to the majority, stepping down (term=#{@current_term})" }
+    @leader_id = nil
+    become_follower
+  end
+
+  # Answers all requests that wait for a commit, with *error* or else with
+  # `Error::NotLeader`.
+  private def reject_pending_requests(error : Error? = nil) : Nil
+    response = ClientResponse.new(success: false, data: Bytes.empty, leader_hint: @leader_id, error: error)
+    while req = @membership_requests.shift?
+      req.response_channel.send(response)
+    end
+    while req = @pending_requests.shift?
+      req.channel.send(response)
     end
   end
 
@@ -160,39 +188,35 @@ module Raft::Node::Leader
     @replicators.each_value(&.notify)
   end
 
-  private def update_replicators_for_config : Nil
-    return unless @role.leader?
+  # Starts replicators for new peers and stops those of removed ones.
+  private def update_replicators : Nil
+    current = peers
 
-    all_peers = @voters + @learners
-
-    # Stop replicators for removed peers
-    removed = @replicators.keys - all_peers
-    removed.each do |peer_id|
-      @replicators[peer_id]?.try(&.stop)
-      @replicators.delete(peer_id)
-      @next_index.delete(peer_id)
-      @match_index.delete(peer_id)
+    (@replicators.keys - current).each do |peer|
+      @replicators.delete(peer).try(&.stop)
+      @next_index.delete(peer)
+      @match_index.delete(peer)
+      @last_contact.delete(peer)
     end
 
-    # Start replicators for new peers
-    next_idx = @log.last_index + 1
-    all_peers.each do |peer|
-      unless @replicators.has_key?(peer)
-        @next_index[peer] = next_idx
-        @match_index[peer] = 0_u64
-        replicator = Replicator.new(
-          peer_id: peer,
-          node_id: @id,
-          transport: @transport,
-          log: @log,
-          current_term: @current_term,
-          next_index: @next_index,
-          commit_index: pointerof(@commit_index),
-          config: @config,
-        )
-        @replicators[peer] = replicator
-        replicator.start
-      end
+    current.each do |peer|
+      next if @replicators.has_key?(peer)
+      @next_index[peer] = @log.last_index + 1
+      @match_index[peer] = 0_u64
+      @last_contact[peer] = Time.instant
+      replicator = Replicator.new(
+        peer_id: peer,
+        node_id: @id,
+        transport: @transport,
+        log: @log,
+        current_term: @current_term,
+        next_index: @next_index[peer],
+        commit_index: pointerof(@commit_index),
+        config: @config,
+        on_error: ->(ex : Exception) { fail(ex) },
+      )
+      @replicators[peer] = replicator
+      replicator.start
     end
   end
 
@@ -204,9 +228,10 @@ module Raft::Node::Leader
       while @running && epoch == @heartbeat_epoch
         sleep @config.heartbeat_interval.milliseconds
         if @running && epoch == @heartbeat_epoch
-          notify_replicators
+          @inbox.send(TimerTick.new(TimerTick::Kind::Heartbeat, epoch))
         end
       end
+    rescue Channel::ClosedError
     end
   end
 

@@ -232,4 +232,23 @@ describe Raft::RPC::Codec do
     bytes.should be_a(Bytes)
     bytes.size.should be > 0
   end
+
+  it "rejects malformed frames" do
+    valid = Raft::RPC::Codec.encode(Raft::RPC::RequestVoteResponse.new(term: 1_u64, vote_granted: true))
+    entries = IO::Memory.new
+    entries.write_byte(3_u8) # AppendEntries that claims to have 2^32 - 1 entries
+    entries.write_bytes(30_u32, IO::ByteFormat::BigEndian)
+    entries.write(Bytes.new(26))
+    entries.write(Bytes.new(4, 0xff_u8))
+    [
+      Bytes[0x77, 0, 0, 0, 0],               # unknown type
+      Bytes[2, 0, 0, 0, 1, 0],               # payload too short for the type
+      Bytes[2, 0, 0, 0, 10] + Bytes.new(10), # payload too long for the type
+      Bytes[2, 0xff, 0xff, 0xff, 0xff],      # over the limit
+      entries.to_slice,
+    ].each do |frame|
+      expect_raises(Raft::Error) { Raft::RPC::Codec.decode(IO::Memory.new(frame)) }
+    end
+    expect_raises(Raft::Error, "too large") { Raft::RPC::Codec.decode(IO::Memory.new(valid), max_size: 8) }
+  end
 end

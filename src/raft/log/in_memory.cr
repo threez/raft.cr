@@ -4,73 +4,80 @@
 # This is the recommended implementation for unit and integration tests.
 class Raft::Log::InMemory < Raft::Log
   def initialize
+    # Replicators may read on other threads
+    @lock = Mutex.new(:reentrant)
     @entries = Array(Entry).new
+    # Index and term of the last compacted entry (0 if nothing was compacted).
+    # `@entries[i]` always holds the entry with index `@base_index + 1 + i`.
+    @base_index = 0_u64
+    @base_term = 0_u64
     @metadata = Metadata.new(current_term: 0_u64, voted_for: nil)
     @snapshot = nil.as({UInt64, UInt64, Bytes}?)
   end
 
   def append(entry : Entry) : Nil
-    pos = entry.index.to_i - 1
-    if pos < @entries.size
-      existing = @entries[pos]
-      if existing.term != entry.term
-        @entries = @entries[0, pos]
-      elsif existing.term == entry.term
-        return
+    @lock.synchronize do
+      return if entry.index <= @base_index # already compacted, hence committed
+      if existing = get(entry.index)
+        return if existing.term == entry.term
+        truncate_from(entry.index)
       end
+      check_contiguous(entry)
+      @entries << entry
     end
-    @entries << entry
   end
 
   def get(index : UInt64) : Entry?
-    pos = index.to_i - 1
-    return if pos < 0 || pos >= @entries.size
-    @entries[pos]
+    @lock.synchronize do
+      return if index <= @base_index || index > last_index
+      @entries[index - @base_index - 1]
+    end
+  end
+
+  def first_index : UInt64
+    @lock.synchronize do
+      @base_index + 1
+    end
   end
 
   def last_index : UInt64
-    @entries.empty? ? 0_u64 : @entries.last.index
+    @lock.synchronize do
+      @base_index + @entries.size
+    end
   end
 
   def last_term : UInt64
-    @entries.empty? ? 0_u64 : @entries.last.term
+    @lock.synchronize do
+      @entries.empty? ? @base_term : @entries.last.term
+    end
   end
 
   def term_at(index : UInt64) : UInt64?
-    get(index).try(&.term)
+    @lock.synchronize do
+      return @base_term if index == @base_index && index > 0
+      get(index).try(&.term)
+    end
   end
 
   def truncate_from(index : UInt64) : Nil
-    keep = index.to_i - 1
-    return if keep < 0
-    if keep < @entries.size
-      @entries = @entries[0, keep]
+    @lock.synchronize do
+      return if index > last_index
+      keep = index > @base_index ? index - @base_index - 1 : 0_u64
+      @entries.truncate(0, keep.to_i)
     end
   end
 
   def slice(from : UInt64, to : UInt64) : Array(Entry)
-    from_pos = from.to_i - 1
-    to_pos = to.to_i - 1
-    return Array(Entry).new if from_pos < 0
-
-    cap = {to_pos - from_pos + 1, @entries.size - from_pos}.min
-    cap = 0 if cap < 0
-    result = Array(Entry).new(cap)
-    from_pos.upto(to_pos) do |idx|
-      break if idx >= @entries.size
-      result << @entries[idx] if idx >= 0
-    end
+    result = Array(Entry).new
+    each_in_range(from, to) { |entry| result << entry }
     result
   end
 
   def each_in_range(from : UInt64, to : UInt64, & : Entry ->) : Nil
-    from_pos = from.to_i - 1
-    to_pos = to.to_i - 1
-    return if from_pos < 0
-
-    from_pos.upto(to_pos) do |idx|
-      break if idx >= @entries.size
-      yield @entries[idx] if idx >= 0
+    from.upto(to) do |idx|
+      entry = get(idx)
+      break unless entry
+      yield entry
     end
   end
 
@@ -82,15 +89,36 @@ class Raft::Log::InMemory < Raft::Log
     @metadata
   end
 
-  def save_snapshot(last_index : UInt64, last_term : UInt64, data : Bytes) : Nil
-    @snapshot = {last_index, last_term, data}
-    @entries.reject! { |entry| entry.index <= last_index }
+  def save_snapshot(last_index : UInt64, last_term : UInt64, data : Bytes,
+                    compact_to : UInt64 = last_index) : Nil
+    @lock.synchronize do
+      return if last_index < @base_index
+      @snapshot = {last_index, last_term, data}
+
+      if term_at(last_index) == last_term
+        compact(Math.min(compact_to, last_index))
+      else
+        # The log ends before the snapshot or diverges from it
+        @entries.clear
+        @base_index = last_index
+        @base_term = last_term
+      end
+    end
   end
 
   def load_snapshot : {UInt64, UInt64, Bytes}?
-    @snapshot
+    @lock.synchronize do
+      @snapshot
+    end
   end
 
   def close : Nil
+  end
+
+  private def compact(up_to : UInt64) : Nil
+    return if up_to <= @base_index
+    @base_term = term_at(up_to) || 0_u64
+    @entries.shift((up_to - @base_index).to_i)
+    @base_index = up_to
   end
 end

@@ -11,6 +11,10 @@ module Raft::RPC
     # :nodoc:
     ENTRY_HEADER_SIZE = 21 # 8 (index) + 8 (term) + 1 (type) + 4 (data_len)
 
+    # Largest payload accepted by `decode`, so that a broken length field cannot
+    # exhaust the memory.
+    MAX_FRAME_SIZE = 128 * 1024 * 1024
+
     # Shared encode buffer — avoids allocating a new IO::Memory per encode.
     # Grows automatically for larger messages and retains capacity across calls.
     # Guarded by a mutex for safety under preview_mt (multi-threaded mode).
@@ -39,13 +43,37 @@ module Raft::RPC
 
     # Reads a TLV frame from *io* and returns the decoded RPC message.
     #
-    # Raises `Raft::Error` on unexpected EOF or unknown type tag.
-    def self.decode(io : IO) : Message
+    # Raises `Raft::Error` if the frame is malformed or its payload is larger
+    # than *max_size*, and `IO::EOFError` if *io* ends within the frame.
+    def self.decode(io : IO, max_size : Int = MAX_FRAME_SIZE) : Message
       tag_byte = io.read_byte
       raise Raft::Error.new("Unexpected EOF reading type tag") unless tag_byte
-      type = Type.new(tag_byte)
-      io.read_bytes(UInt32, FORMAT) # consume TLV length (fields are self-delimiting)
-      decode_payload(type, io)
+      type = Type.from_value?(tag_byte) || raise Raft::Error.new("Unknown message type #{tag_byte}")
+      size = io.read_bytes(UInt32, FORMAT)
+      raise Raft::Error.new("#{type} message of #{size} bytes is too large") if size > max_size
+      decode_frame(type, read_payload(io, size.to_i))
+    end
+
+    private def self.decode_frame(type : Type, payload : Bytes) : Message
+      io = IO::Memory.new(payload)
+      message = decode_payload(type, io)
+      raise Raft::Error.new("Trailing data in #{type} message") unless io.pos == payload.size
+      message
+    rescue ex : IO::EOFError | IndexError | OverflowError | ArgumentError
+      raise Raft::Error.new("Malformed #{type} message", cause: ex)
+    end
+
+    private def self.read_payload(io : IO, size : Int32) : Bytes
+      if io.is_a?(IO::Memory)
+        # Zero-copy: slice directly instead of allocating
+        raise IO::EOFError.new if size > io.size - io.pos
+        payload = io.to_slice[io.pos, size]
+        io.pos += size
+      else
+        payload = Bytes.new(size)
+        io.read_fully(payload)
+      end
+      payload
     end
 
     # --- Encode helpers ---
@@ -111,6 +139,7 @@ module Raft::RPC
     private def self.encode_payload(msg : Handshake, io : IO) : Nil
       io.write(msg.hmac)
       io.write(msg.nonce)
+      write_string(io, msg.node_id)
     end
 
     private def self.encode_payload(msg : Ping, io : IO) : Nil
@@ -133,7 +162,7 @@ module Raft::RPC
 
     # --- Decode ---
 
-    private def self.decode_payload(type : Type, io : IO) : Message
+    private def self.decode_payload(type : Type, io : IO::Memory) : Message
       case type
       in .request_vote?
         RequestVote.new(
@@ -190,18 +219,7 @@ module Raft::RPC
           vote_granted: read_bool(io),
         )
       in .handshake?
-        hmac, nonce = if io.is_a?(IO::Memory)
-                        pos = io.pos
-                        io.pos += 64
-                        {io.to_slice[pos, 32], io.to_slice[pos + 32, 32]}
-                      else
-                        h = Bytes.new(32)
-                        io.read_fully(h)
-                        n = Bytes.new(32)
-                        io.read_fully(n)
-                        {h, n}
-                      end
-        Handshake.new(hmac: hmac, nonce: nonce)
+        Handshake.new(hmac: read_slice(io, 32), nonce: read_slice(io, 32), node_id: read_string(io))
       in .ping?
         Ping.new(sequence: io.read_bytes(UInt64, FORMAT))
       in .pong?
@@ -260,54 +278,31 @@ module Raft::RPC
       end
     end
 
-    private def self.read_bytes_field(io : IO) : Bytes
-      len = io.read_bytes(UInt32, FORMAT).to_i
-      return Bytes.empty if len == 0
-      # Zero-copy: if reading from an in-memory buffer, slice directly
-      # instead of allocating. Avoids per-entry allocation for AppendEntries
-      # and per-chunk allocation for InstallSnapshot.
-      if io.is_a?(IO::Memory)
-        pos = io.pos
-        io.pos += len
-        io.to_slice[pos, len]
-      else
-        slice = Bytes.new(len)
-        io.read_fully(slice)
-        slice
-      end
+    # Data fields are slices of the frame, which avoids an allocation per entry.
+    private def self.read_slice(io : IO::Memory, size : Int32) : Bytes
+      slice = io.to_slice[io.pos, size]
+      io.pos += size
+      slice
     end
 
-    private def self.read_entries(io : IO) : Array(Log::Entry)
+    private def self.read_bytes_field(io : IO::Memory) : Bytes
+      read_slice(io, io.read_bytes(UInt32, FORMAT).to_i)
+    end
+
+    private def self.read_entries(io : IO::Memory) : Array(Log::Entry)
       count = io.read_bytes(UInt32, FORMAT)
-      if io.is_a?(IO::Memory)
-        # Fast path: read entry headers directly from buffer, zero-copy data
-        buf = io.to_slice
-        Array(Log::Entry).new(count.to_i) do
-          hdr = buf[io.pos, ENTRY_HEADER_SIZE]
-          io.pos += ENTRY_HEADER_SIZE
-          index = FORMAT.decode(UInt64, hdr[0, 8])
-          term = FORMAT.decode(UInt64, hdr[8, 8])
-          entry_type = Log::EntryType.new(hdr[16])
-          data_len = FORMAT.decode(UInt32, hdr[17, 4]).to_i
-          data = if data_len > 0
-                   pos = io.pos
-                   io.pos += data_len
-                   buf[pos, data_len]
-                 else
-                   Bytes.empty
-                 end
-          Log::Entry.new(index: index, term: term, entry_type: entry_type, data: data)
-        end
-      else
-        Array(Log::Entry).new(count.to_i) do
-          index = io.read_bytes(UInt64, FORMAT)
-          term = io.read_bytes(UInt64, FORMAT)
-          type_byte = io.read_byte
-          raise Raft::Error.new("Unexpected EOF reading entry type") unless type_byte
-          entry_type = Log::EntryType.new(type_byte)
-          data = read_bytes_field(io)
-          Log::Entry.new(index: index, term: term, entry_type: entry_type, data: data)
-        end
+      if count.to_u64 * ENTRY_HEADER_SIZE > io.size - io.pos
+        raise Raft::Error.new("Message is too short for #{count} entries")
+      end
+      Array(Log::Entry).new(count.to_i) do
+        header = read_slice(io, ENTRY_HEADER_SIZE)
+        type = Log::EntryType.from_value?(header[16]) || raise Raft::Error.new("Unknown entry type #{header[16]}")
+        Log::Entry.new(
+          index: FORMAT.decode(UInt64, header[0, 8]),
+          term: FORMAT.decode(UInt64, header[8, 8]),
+          entry_type: type,
+          data: read_slice(io, FORMAT.decode(UInt32, header[17, 4]).to_i),
+        )
       end
     end
   end

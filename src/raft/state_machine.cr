@@ -26,6 +26,11 @@ module Raft
     # Called by the Raft node after a log entry is committed (replicated to a
     # majority). The returned bytes are sent back to the client that proposed
     # the command via `Node#propose`.
+    #
+    # Must not raise: the node cannot tell how much of the command took effect,
+    # so it stops (see `Node#error`). Report errors in the response instead.
+    #
+    # *command* is empty when `Node#read` confirms the leadership.
     abstract def apply(command : Bytes) : Bytes
 
     # Applies a batch of committed commands and returns their responses in order.

@@ -24,18 +24,34 @@ class PipeIO < IO
 end
 
 class TestStateMachine < Raft::StateMachine
-  getter applied = Array(Bytes).new
+  @applied = Array(Bytes).new
+  # Specs may read on another thread than the node applies
+  @lock = Mutex.new
+
+  def applied : Array(Bytes)
+    @lock.synchronize { @applied.dup }
+  end
 
   def apply(command : Bytes) : Bytes
-    @applied << command
+    @lock.synchronize { @applied << command }
     command
   end
 
   def snapshot : Bytes
-    Bytes.empty
+    io = IO::Memory.new
+    @applied.each do |command|
+      io.write_bytes(command.size)
+      io.write(command)
+    end
+    io.to_slice
   end
 
   def restore(io : IO) : Nil
+    applied = Array(Bytes).new
+    until io.peek.try(&.empty?)
+      applied << Bytes.new(io.read_bytes(Int32)).tap { |command| io.read_fully(command) }
+    end
+    @lock.synchronize { @applied = applied }
   end
 end
 
@@ -85,4 +101,19 @@ class TestCluster
   def leader : Raft::Node?
     @nodes.find(&.role.leader?)
   end
+end
+
+# Crystal only prints exceptions that end a fiber. Let the run fail as well.
+module Crystal
+  class_getter unhandled_in_fibers = Atomic(Int32).new(0)
+
+  def self.print_buffered(message : String, *args, to io : IO, exception = nil, backtrace = nil) : Nil
+    @@unhandled_in_fibers.add(1) if message.starts_with?("Unhandled exception in spawn")
+    previous_def
+  end
+end
+
+Spec.after_suite do
+  count = Crystal.unhandled_in_fibers.get
+  raise "#{count} fiber(s) ended with an unhandled exception, see above" if count > 0
 end

@@ -16,6 +16,7 @@ require "./raft/node/role"
 require "./raft/node/follower"
 require "./raft/node/candidate"
 require "./raft/node/leader"
+require "./raft/node/membership"
 require "./raft/node/replicator"
 require "./raft/rtt_monitor"
 require "./raft/node"
@@ -39,5 +40,5 @@ require "./raft/node"
 # node.stop
 # ```
 module Raft
-  VERSION = "0.2.3"
+  VERSION = "0.3.0"
 end

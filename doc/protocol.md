@@ -41,33 +41,51 @@ the serialization implementation.
 
 ## Connection Handshake (Cookie Authentication)
 
-The **first** TLV message on a new TCP connection is a `Handshake` frame
-(type `0x00`). Both sides exchange a challenge and verify the peer holds the
-same cookie. On failure, an `Error` frame (type `0xFF`) is sent before closing.
+A new TCP connection starts with three `Handshake` frames (type `0x00`). They
+prove that both sides know the same cookie, and tell each side the node ID of the
+other. On failure, an `Error` frame (type `0xFF`) is sent before closing.
 
 ### Protocol Flow
 
 ```
 Initiator                              Responder
     │                                      │
-    │── TLV Handshake (0x00) ────────────▶ │  (hmac + nonce, 69 bytes)
-    │                                      │  verify HMAC
-    │                                      │  if invalid → TLV Error (0xFF), close
+    │── nonce_i, id_i ───────────────────▶ │
     │                                      │
-    │ ◀──── TLV Handshake (0x00) ───────── │  (hmac + nonce, 69 bytes)
-    │  verify HMAC                         │
-    │  if invalid → close                  │
+    │ ◀── nonce_r, id_r, proof_r ───────── │
+    │  verify proof_r                      │
     │                                      │
-    │ ◀════ TLV Raft messages ═══════════▶ │
+    │── proof_i ─────────────────────────▶ │
+    │                                      │  verify proof_i
+    │ ═════ TLV Raft messages ═══════════▶ │
 ```
 
-### Handshake TLV Payload (type 0x00, 64 bytes payload)
+The proofs are
 
 ```
-┌──────────────────────────┬──────────────────────────┐
-│ HMAC-SHA256(cookie, R)   │ R (random nonce)          │
-│ 32 bytes                 │ 32 bytes                  │
-└──────────────────────────┴──────────────────────────┘
+HMAC-SHA256(cookie, role | nonce_i | nonce_r | len(id_i) | id_i | len(id_r) | id_r)
+```
+
+where `role` is one byte (`1` initiator, `2` responder) and lengths are
+`UInt32 BE`. Both sides contribute a fresh random nonce, so a recorded handshake
+cannot be replayed. The comparison takes constant time.
+
+The initiator also checks that `id_r` is the peer it wanted to reach. The
+responder attributes all messages on the connection to `id_i`. Messages only flow
+from the initiator to the responder; the other direction uses its own connection.
+
+Only the handshake is authenticated. The messages that follow are neither
+encrypted nor protected against modification, so use a trusted network or a
+tunnel.
+
+### Handshake TLV Payload (type 0x00)
+
+```
+┌───────────────────┬────────────────┬─────────────┬──────────┐
+│ proof             │ nonce          │ node_id_len │ node_id  │
+│ 32 bytes          │ 32 bytes       │ 2 bytes     │ N bytes  │
+│ zero in frame 1   │ zero in frame 3│ UInt16 BE   │ UTF-8    │
+└───────────────────┴────────────────┴─────────────┴──────────┘
 ```
 
 ### Error TLV Payload (type 0xFF)
@@ -80,20 +98,14 @@ Initiator                              Responder
 └─────────────────┴──────────────┘
 ```
 
-### Steps
+### Limits
 
-1. **Initiator** generates 32 random bytes `R` via `Random::Secure`, computes
-   `HMAC-SHA256(cookie, R)`, and writes the 64-byte frame.
-2. **Responder** reads 64 bytes, splits into `received_hmac` and `R`, recomputes
-   `HMAC-SHA256(cookie, R)` with its own cookie, and performs a **constant-time
-   comparison**. If mismatch: write single byte `0xFF` and close the socket.
-3. **Responder** generates its own 32 random bytes, computes its HMAC, and writes
-   its 64-byte challenge back.
-4. **Initiator** verifies the responder's HMAC the same way. If invalid: close.
-5. Connection is now authenticated. TLV message exchange begins.
+- Frames of up to 1 KiB during the handshake, which must finish in 5 seconds per
+  read
+- Frames of up to 128 MiB afterwards
+- Commands of up to 64 MiB (`Node::MAX_COMMAND_SIZE`)
 
-On failure, an `Error` TLV frame (type `0xFF`) is sent with a human-readable
-message, then the connection is closed. Raises `Raft::Error::AuthenticationFailed`.
+A malformed or oversized frame closes the connection.
 
 See `Raft::Transport::Handshake` source for the implementation.
 
@@ -103,18 +115,35 @@ See `Raft::Transport::Handshake` source for the implementation.
 
 ### log.bin — Append-only entry file
 
+The file starts with a 24-byte header that names the last compacted entry
+(both numbers are 0 if nothing was compacted). The first record in the file is
+the entry `base_index + 1`, and indexes have no gaps.
+
+```
+┌────────────┬────────────┬────────────┐
+│ "RAFTLOG2" │ base_index │ base_term  │
+│ 8 bytes    │ 8 bytes    │ 8 bytes    │
+│ ASCII      │ UInt64 BE  │ UInt64 BE  │
+└────────────┴────────────┴────────────┘
+```
+
 Each entry is a fixed-header record:
 
 ```
-┌──────────┬──────────┬───────────┬──────────────┬──────────────┐
-│ Index    │ Term     │ Type      │ Data Length  │ Data         │
-│ 8 bytes  │ 8 bytes  │ 1 byte    │ 4 bytes      │ N bytes      │
-│ UInt64BE │ UInt64BE │ UInt8     │ UInt32BE     │ raw bytes    │
-└──────────┴──────────┴───────────┴──────────────┴──────────────┘
+┌──────────┬──────────┬──────────┬───────────┬──────────────┬──────────────┐
+│ CRC32    │ Index    │ Term     │ Type      │ Data Length  │ Data         │
+│ 4 bytes  │ 8 bytes  │ 8 bytes  │ 1 byte    │ 4 bytes      │ N bytes      │
+│ UInt32BE │ UInt64BE │ UInt64BE │ UInt8     │ UInt32BE     │ raw bytes    │
+└──────────┴──────────┴──────────┴───────────┴──────────────┴──────────────┘
 ```
 
-Header is 21 bytes + variable-length data. Incomplete trailing records
-(from a crash mid-write) are detected during index rebuild and ignored.
+The record header is 25 bytes. The checksum covers everything after itself,
+including the data. When the file is opened, an incomplete record at the end
+(from a crash mid-write) is cut off. A bad checksum or a gap anywhere else
+raises `Error::LogCorrupted`.
+
+Files written by versions up to 0.2.3 have no file header and no checksums.
+They are converted on open. Older versions cannot read the converted file.
 
 ### metadata.bin — Current term and voted-for
 
@@ -139,4 +168,26 @@ Written atomically via tmp+rename. `voted_for_len = 0` means no vote.
 ```
 
 Written atomically via tmp+rename. After a successful snapshot, log entries
-up to `last_index` are compacted (rewritten excluding old entries).
+are compacted (rewritten excluding old entries). This normally removes entries up
+to `last_index`, but the leader keeps those that a peer has not replicated yet.
+
+`data` starts with the cluster membership, followed by the bytes returned by
+`StateMachine#snapshot`. `InstallSnapshot` transfers the same data:
+
+```
+┌────────────┬────────────────┬──────────────┬───────────────┐
+│ "RAFTSNP2" │ membership_len │ membership   │ state machine │
+│ 8 bytes    │ 4 bytes        │ N bytes      │ N bytes       │
+│ ASCII      │ UInt32 BE      │ see below    │ raw bytes     │
+└────────────┴────────────────┴──────────────┴───────────────┘
+```
+
+Data without this prefix (written up to version 0.2.3) is passed to the state
+machine as it is.
+
+### Membership
+
+Used in snapshots and as the data of `Config` entries: a version byte (`2`), then
+the voters and the learners. Each list is a `UInt32 BE` count followed by strings
+with a `UInt16 BE` length. The voters include the leader. Entries of version 1
+(up to 0.2.3) did not, and are ignored.

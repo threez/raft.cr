@@ -4,7 +4,10 @@ module Raft
   # All timeout values are in milliseconds. Sensible defaults are provided
   # for production use. For testing, use shorter timeouts (e.g., 50-100ms
   # election timeout, 25ms heartbeat).
-  struct Config
+  #
+  # Each `Node` works on its own copy, so later changes to the object passed to
+  # `Node.new` have no effect.
+  class Config
     # Minimum election timeout in milliseconds. A follower that receives no
     # heartbeat within a random duration between this and `election_timeout_max`
     # will start a pre-vote round.
@@ -49,7 +52,8 @@ module Raft
 
     # Enable automatic RTT-based timeout tuning. When enabled, the node
     # periodically measures round-trip time to peers and adjusts heartbeat
-    # and election timeouts following etcd best practices.
+    # and election timeouts following etcd best practices. The configured
+    # timeouts are lower limits.
     getter? rtt_tuning : Bool
 
     # Interval in seconds between RTT measurement probes. Default: 60.

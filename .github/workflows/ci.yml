@@ -35,7 +35,7 @@ jobs:
     needs: lint
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -51,3 +51,6 @@ jobs:
       - run: shards install
       - name: Run specs
         run: crystal spec --order=random
+      - name: Run specs on several threads
+        run: crystal spec --order=random -Dpreview_mt
+        timeout-minutes: 10
