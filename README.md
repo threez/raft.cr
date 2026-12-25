@@ -137,6 +137,44 @@ Tuning formula:
 The configured timeouts are lower limits, since a fast network does not make the
 disk any faster.
 
+### Prometheus Metrics
+
+`Raft::PrometheusCollector` exports nodes to Prometheus. It is optional and needs the shard
+[prometheus](https://github.com/threez/prometheus.cr) and Crystal >= 1.22. Add it to your `shard.yml`:
+
+```yaml
+dependencies:
+  prometheus:
+    github: threez/prometheus.cr
+    version: ~> 0.3.0
+```
+
+Then load the collector explicitly:
+
+```crystal
+require "raft"
+require "raft/prometheus"
+require "prometheus/server"
+
+registry = Prometheus::Registry.new
+registry.register Raft::PrometheusCollector.new(node)
+
+server = Prometheus::Server.new(registry, port: 9464)
+spawn { server.listen }
+```
+
+All series have the label `node`. To export several nodes of one process, pass them all to one
+collector, or use `add` and `remove`.
+
+- `raft_elections_started_total`, `raft_elections_won_total`
+- `raft_proposals_committed_total`, `raft_proposal_batches_total`: counted on the leader
+- `raft_entries_applied_total`
+- `raft_snapshots_installed_total`, `raft_snapshots_taken_total`
+- `raft_term`, `raft_commit_index`, `raft_applied_index`
+- `raft_running`: 0 after a stop or a failure
+- `raft_has_leader`: 1 if the node knows the current leader
+- `raft_role{raft_role="leader"}`: 1 for the current role, 0 for the others
+
 ### Active-Passive Mode
 
 For 2-node clusters, standard Raft requires both nodes for quorum — if one fails, the cluster is unavailable. Active-passive mode lowers quorum to 1, allowing either node to operate independently.
@@ -217,7 +255,7 @@ Full API documentation: `crystal docs`
 
 ```bash
 make           # clean, format, lint, docs, spec
-make spec          # run tests (~107 specs)
+make spec          # run tests
 make lint          # ameba linter
 make fmt           # crystal format
 make bench         # all benchmarks (codec, log, propose, cluster)
@@ -230,7 +268,7 @@ make example       # build KV store server + client
 make docs          # generate API docs
 ```
 
-Requires Crystal >= 1.19.1.
+Requires Crystal >= 1.19.1. Developing raft.cr itself requires Crystal >= 1.22, because of the shard `prometheus`.
 
 ## Contributing
 

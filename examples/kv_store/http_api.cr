@@ -1,11 +1,14 @@
 require "http/server"
 require "json"
+require "prometheus/server"
+require "../../src/raft/prometheus"
 
 # HTTP API wrapping a Raft node and KVStore state machine.
 #
 # Routes:
 #   GET  /_leader  → 204 if leader, 307 redirect if follower, 503 if unknown
 #   GET  /_status  → 200 + JSON with node state and metrics
+#   GET  /_metrics → 200 + metrics for Prometheus
 #   PUT  /:key     → 201 on success, 307 if not leader
 #   GET  /:key     → 200 + body, 404 if missing, 307 if not leader
 #   DELETE /:key   → 204 on success, 307 if not leader
@@ -19,6 +22,9 @@ class HttpApi
 
   def initialize(@node : Raft::Node, @kv_store : KVStore)
     @server = uninitialized HTTP::Server
+    registry = Prometheus::Registry.new
+    registry.register Raft::PrometheusCollector.new(@node)
+    @exporter = Prometheus::Server::Handler.new(registry)
   end
 
   def start(port : Int32) : Nil
@@ -45,6 +51,11 @@ class HttpApi
 
     if path == "/_status"
       handle_status(context)
+      return
+    end
+
+    if path == "/_metrics"
+      @exporter.serve(context)
       return
     end
 

@@ -33,6 +33,10 @@ module Raft
     # Index of the highest committed log entry.
     property commit_index : UInt64 = 0_u64
 
+    # Index of the last log entry applied to the state machine. If it stays
+    # behind `commit_index`, the state machine is too slow.
+    property applied_index : UInt64 = 0_u64
+
     # Current role as a string: `"follower"`, `"candidate"`, or `"leader"`.
     property role : String = "follower"
 
@@ -48,6 +52,7 @@ module Raft
         "batches_processed"   => @batches_processed,
         "term"                => @term,
         "commit_index"        => @commit_index,
+        "applied_index"       => @applied_index,
         "role"                => @role,
       } of String => UInt64 | String
     end

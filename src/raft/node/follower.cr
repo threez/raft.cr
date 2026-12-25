@@ -70,6 +70,7 @@ module Raft::Node::Follower
       @state_machine.restore(IO::Memory.new(@initial_state))
     end
     @last_applied = @last_snapshot_index
+    @metrics.applied_index = @last_applied
     @commit_index = index - 1
     apply_committed_entries
   end
@@ -176,6 +177,7 @@ module Raft::Node::Follower
     # Everything after the snapshot was dropped if the log had diverged
     @commit_index = index if index > @commit_index || @log.last_index == index
     @metrics.commit_index = @commit_index
+    @metrics.applied_index = index
     @metrics.snapshots_installed += 1
     LOGGER.info { "Node #{@id} installed snapshot (index=#{index})" }
   end

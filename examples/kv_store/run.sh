@@ -9,6 +9,7 @@ if [ "${1:-}" = "clean" ]; then
 fi
 
 echo "Building KV store example..."
+shards install
 mkdir -p bin
 crystal build examples/kv_store/main.cr -o bin/kv_store
 crystal build examples/kv_store/client.cr -o bin/kv_client
@@ -40,6 +41,7 @@ echo "  curl -X PUT  localhost:8001/hello -d 'world'"
 echo "  curl         localhost:8001/hello"
 echo "  curl -X DELETE localhost:8001/hello"
 echo "  curl         localhost:8001/_leader"
+echo "  curl         localhost:8001/_metrics"
 echo ""
 echo "Or with the client CLI:"
 echo "  bin/kv_client put hello world"

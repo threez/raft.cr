@@ -35,7 +35,27 @@ describe Raft::Metrics do
     leader.metrics.term.should be > 0
     wait_until { cluster.nodes.all?(&.metrics.commit_index.==(leader.metrics.commit_index)) }.should be_true
     cluster.nodes.map(&.metrics.term).uniq!.size.should eq(1)
+    wait_until { cluster.nodes.all?(&.metrics.applied_index.==(leader.metrics.commit_index)) }.should be_true
 
     cluster.stop
+  end
+
+  it "knows the indexes of the snapshot after a restart" do
+    Raft::Transport::InMemory.reset
+    log = Raft::Log::InMemory.new
+    build = -> do
+      Raft::Node.new(id: "a", peers: [] of String, state_machine: TestStateMachine.new,
+        transport: Raft::Transport::InMemory.new("a"), log: log,
+        config: Raft::Config.new(election_timeout_min: 50, election_timeout_max: 100, heartbeat_interval: 25))
+    end
+    node = build.call
+    node.start
+    wait_until { node.role.leader? }.should be_true
+    node.propose("x".to_slice)
+    node.stop
+
+    restarted = build.call.metrics
+    restarted.applied_index.should eq(2) # the no-op of the leader and "x"
+    restarted.commit_index.should eq(2)
   end
 end

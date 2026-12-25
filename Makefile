@@ -58,6 +58,7 @@ bench-mt:
 	CRYSTAL_WORKERS=4 crystal run bench/raft_bench.cr --release -Dpreview_mt
 
 example:
+	shards install
 	mkdir -p bin
 	crystal build examples/kv_store/main.cr -o bin/kv_store
 	crystal build examples/kv_store/client.cr -o bin/kv_client
