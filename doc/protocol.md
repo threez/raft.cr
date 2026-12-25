@@ -41,33 +41,51 @@ the serialization implementation.
 
 ## Connection Handshake (Cookie Authentication)
 
-The **first** TLV message on a new TCP connection is a `Handshake` frame
-(type `0x00`). Both sides exchange a challenge and verify the peer holds the
-same cookie. On failure, an `Error` frame (type `0xFF`) is sent before closing.
+A new TCP connection starts with three `Handshake` frames (type `0x00`). They
+prove that both sides know the same cookie, and tell each side the node ID of the
+other. On failure, an `Error` frame (type `0xFF`) is sent before closing.
 
 ### Protocol Flow
 
 ```
 Initiator                              Responder
     │                                      │
-    │── TLV Handshake (0x00) ────────────▶ │  (hmac + nonce, 69 bytes)
-    │                                      │  verify HMAC
-    │                                      │  if invalid → TLV Error (0xFF), close
+    │── nonce_i, id_i ───────────────────▶ │
     │                                      │
-    │ ◀──── TLV Handshake (0x00) ───────── │  (hmac + nonce, 69 bytes)
-    │  verify HMAC                         │
-    │  if invalid → close                  │
+    │ ◀── nonce_r, id_r, proof_r ───────── │
+    │  verify proof_r                      │
     │                                      │
-    │ ◀════ TLV Raft messages ═══════════▶ │
+    │── proof_i ─────────────────────────▶ │
+    │                                      │  verify proof_i
+    │ ═════ TLV Raft messages ═══════════▶ │
 ```
 
-### Handshake TLV Payload (type 0x00, 64 bytes payload)
+The proofs are
 
 ```
-┌──────────────────────────┬──────────────────────────┐
-│ HMAC-SHA256(cookie, R)   │ R (random nonce)          │
-│ 32 bytes                 │ 32 bytes                  │
-└──────────────────────────┴──────────────────────────┘
+HMAC-SHA256(cookie, role | nonce_i | nonce_r | len(id_i) | id_i | len(id_r) | id_r)
+```
+
+where `role` is one byte (`1` initiator, `2` responder) and lengths are
+`UInt32 BE`. Both sides contribute a fresh random nonce, so a recorded handshake
+cannot be replayed. The comparison takes constant time.
+
+The initiator also checks that `id_r` is the peer it wanted to reach. The
+responder attributes all messages on the connection to `id_i`. Messages only flow
+from the initiator to the responder; the other direction uses its own connection.
+
+Only the handshake is authenticated. The messages that follow are neither
+encrypted nor protected against modification, so use a trusted network or a
+tunnel.
+
+### Handshake TLV Payload (type 0x00)
+
+```
+┌───────────────────┬────────────────┬─────────────┬──────────┐
+│ proof             │ nonce          │ node_id_len │ node_id  │
+│ 32 bytes          │ 32 bytes       │ 2 bytes     │ N bytes  │
+│ zero in frame 1   │ zero in frame 3│ UInt16 BE   │ UTF-8    │
+└───────────────────┴────────────────┴─────────────┴──────────┘
 ```
 
 ### Error TLV Payload (type 0xFF)
@@ -80,20 +98,14 @@ Initiator                              Responder
 └─────────────────┴──────────────┘
 ```
 
-### Steps
+### Limits
 
-1. **Initiator** generates 32 random bytes `R` via `Random::Secure`, computes
-   `HMAC-SHA256(cookie, R)`, and writes the 64-byte frame.
-2. **Responder** reads 64 bytes, splits into `received_hmac` and `R`, recomputes
-   `HMAC-SHA256(cookie, R)` with its own cookie, and performs a **constant-time
-   comparison**. If mismatch: write single byte `0xFF` and close the socket.
-3. **Responder** generates its own 32 random bytes, computes its HMAC, and writes
-   its 64-byte challenge back.
-4. **Initiator** verifies the responder's HMAC the same way. If invalid: close.
-5. Connection is now authenticated. TLV message exchange begins.
+- Frames of up to 1 KiB during the handshake, which must finish in 5 seconds per
+  read
+- Frames of up to 128 MiB afterwards
+- Commands of up to 64 MiB (`Node::MAX_COMMAND_SIZE`)
 
-On failure, an `Error` TLV frame (type `0xFF`) is sent with a human-readable
-message, then the connection is closed. Raises `Raft::Error::AuthenticationFailed`.
+A malformed or oversized frame closes the connection.
 
 See `Raft::Transport::Handshake` source for the implementation.
 

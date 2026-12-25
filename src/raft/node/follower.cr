@@ -86,8 +86,9 @@ module Raft::Node::Follower
 
   # Collects the chunks of a snapshot and installs it when complete.
   #
-  # Only a complete snapshot is acknowledged. If a chunk gets lost, the rest is
-  # ignored and the leader starts over after a timeout.
+  # Only a complete snapshot is acknowledged with its index. If a chunk gets
+  # lost, the rest is ignored and the leader starts over after a timeout. The
+  # other responses carry index 0 and just show the leader that we are alive.
   private def handle_install_snapshot(msg : RPC::InstallSnapshot) : Nil
     if msg.term < @current_term
       send_snapshot_response(msg.leader_id, 0_u64)
@@ -109,10 +110,15 @@ module Raft::Node::Follower
     end
 
     buffer = @snapshot_buffer
-    return if buffer.nil? || @snapshot_source != source || msg.offset != buffer.size
-
-    buffer.write(msg.data)
-    return unless msg.done?
+    complete = false
+    if buffer && @snapshot_source == source && msg.offset == buffer.size
+      buffer.write(msg.data)
+      complete = msg.done?
+    end
+    unless buffer && complete
+      send_snapshot_response(msg.leader_id, 0_u64)
+      return
+    end
 
     @snapshot_buffer = nil
     install_snapshot(msg.last_included_index, msg.last_included_term, buffer.to_slice)

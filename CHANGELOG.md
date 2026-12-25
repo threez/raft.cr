@@ -22,10 +22,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the leader. When upgrading, pass the actual members to `Node.new`.
 - `add_peer`, `add_learner`, `promote_learner` and `remove_peer` block until the
   change is committed, and are carried out one at a time.
+- The TCP handshake is a mutual challenge-response and transmits the node ID. Peers
+  must be reachable under the ID they have in `peer_addresses`.
+- `Node#stop` waits for the event loop. After an exception in the event loop the
+  node stops by itself.
+- A leader that lost contact to the majority steps down.
+- `Transport#send` must not block in custom transports. They can implement the new
+  `Transport#deliver` for snapshots.
 - `Node#peers` never contains the node itself.
+
+### Added
+
+- Optional `timeout` for `propose`, `read` and the membership changes.
+- `Node#running?` and `Node#error`.
+- Limits for frames and commands (`Node::MAX_COMMAND_SIZE`), and batches end after
+  1 MiB of commands.
 
 ### Fixed
 
+- TCP peers were identified by IP address. Clusters with host names, or with more
+  than three nodes on one host, did not work.
+- An exception in the event loop left a node that looked alive but hung.
+- `propose` could hang when the node was stopped or had no majority.
+- An unreachable TCP peer blocked the whole node for seconds.
+- A recorded handshake could be replayed to authenticate.
+- Unauthenticated peers could cause huge memory allocations.
 - A follower that missed messages was never contacted again.
 - Followers adopted the leader's peer list after a membership change, so they
   counted themselves as a peer, forgot the leader and could not elect a new one.

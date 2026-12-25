@@ -145,12 +145,18 @@ describe "Raft replication" do
     peer.receive(RPC::RequestVote)
     peer.send("a", RPC::RequestVoteResponse.new(term: vote.term, vote_granted: true))
 
-    # Never answer
+    # Answer the heartbeats, as the leader would step down otherwise, but
+    # pretend that the batches got lost
     batches = heartbeats = 0
     deadline = Time.instant + 600.milliseconds
     while Time.instant < deadline
       next unless message = peer.receive(RPC::AppendEntries, 50.milliseconds)
-      message.entries.empty? ? (heartbeats += 1) : (batches += 1)
+      if message.entries.empty?
+        heartbeats += 1
+        peer.send("a", RPC::AppendEntriesResponse.new(term: vote.term, success: true, match_index: 0_u64))
+      else
+        batches += 1
+      end
     end
     heartbeats.should be > 10
     batches.should be >= 3
@@ -176,13 +182,14 @@ describe "Raft replication" do
     follower.node.start
     leader.send("f", chunk(0, "aaa,", false))
     leader.send("f", chunk(8, "ccc", true)) # the chunk at offset 4 got lost
-    leader.receive(RPC::InstallSnapshotResponse, 100.milliseconds).should be_nil
+    2.times { leader.receive(RPC::InstallSnapshotResponse).not_nil!.last_included_index.should eq(0) }
     follower.machine.applied.should be_empty
 
     leader.send("f", chunk(0, "aaa,", false))
     leader.send("f", chunk(4, "bbb,", false))
     leader.send("f", chunk(8, "ccc", true))
-    leader.receive(RPC::InstallSnapshotResponse).not_nil!.last_included_index.should eq(9)
+    indexes = Array.new(3) { leader.receive(RPC::InstallSnapshotResponse).not_nil!.last_included_index }
+    indexes.should eq([0, 0, 9])
     follower.machine.applied.should eq(%w[aaa bbb ccc])
     follower.node.stop
   end

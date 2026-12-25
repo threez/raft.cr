@@ -18,10 +18,17 @@ class Raft::Transport::InMemory < Raft::Transport
   end
 
   def send(peer_id : String, message : RPC::Message) : Nil
-    return if partitioned?(peer_id)
-    if ch = @@registry[peer_id]?
-      ch.send(RPC::Envelope.new(from: @node_id, message: message))
+    return unless ch = channel_to(peer_id)
+    select
+    when ch.send(RPC::Envelope.new(from: @node_id, message: message))
+    else # inbox full
     end
+  rescue Channel::ClosedError
+  end
+
+  def deliver(peer_id : String, message : RPC::Message) : Nil
+    channel_to(peer_id).try(&.send(RPC::Envelope.new(from: @node_id, message: message)))
+  rescue Channel::ClosedError
   end
 
   def stop : Nil
@@ -43,6 +50,10 @@ class Raft::Transport::InMemory < Raft::Transport
   def self.heal(a : String, b : String) : Nil
     @@partitions.delete({a, b})
     @@partitions.delete({b, a})
+  end
+
+  private def channel_to(peer_id : String) : Channel(RPC::Envelope)?
+    @@registry[peer_id]? unless partitioned?(peer_id)
   end
 
   private def partitioned?(peer_id : String) : Bool

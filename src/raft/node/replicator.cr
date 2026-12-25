@@ -16,6 +16,9 @@
 class Raft::Node::Replicator
   # Upper limit for the time between two attempts to send a snapshot.
   MAX_SNAPSHOT_RETRY = 10.seconds
+  # A batch ends when its commands reach this size. A larger command is sent
+  # alone.
+  MAX_BATCH_BYTES = 1024 * 1024
 
   @awaiting_snapshot : UInt64?
   @last_sent : Time::Instant
@@ -25,7 +28,8 @@ class Raft::Node::Replicator
                  @log : Log, @current_term : UInt64,
                  @next_index : Hash(String, UInt64),
                  @commit_index : Pointer(UInt64),
-                 @config : Config)
+                 @config : Config,
+                 @on_error : Exception -> Nil)
     @notify_channel = Channel(Nil).new(1)
     @ack_channel = Channel(Bool).new(@config.max_inflight_rpcs)
     @pipeline_next_index = 1_u64
@@ -81,7 +85,7 @@ class Raft::Node::Replicator
       send_snapshot_if_needed
       unless @awaiting_snapshot
         while @inflight.size < @config.max_inflight_rpcs && @pipeline_next_index <= @log.last_index
-          send_pipeline_batch
+          break unless send_pipeline_batch
         end
       end
       send_heartbeat if heartbeat_due?
@@ -94,6 +98,8 @@ class Raft::Node::Replicator
       end
     end
   rescue Channel::ClosedError
+  rescue ex
+    @on_error.call(ex)
   end
 
   private def confirmed_next : UInt64
@@ -156,14 +162,29 @@ class Raft::Node::Replicator
     @inflight.empty? && @awaiting_snapshot.nil? && @commit_index.value > @sent_commit
   end
 
-  # Send one pipelined batch starting at @pipeline_next_index and advance the cursor.
-  private def send_pipeline_batch : Nil
-    entries_end = Math.min(@log.last_index, @pipeline_next_index + @config.max_entries_per_rpc.to_u64 - 1)
-    entries = @log.slice(@pipeline_next_index, entries_end)
+  # Send one pipelined batch starting at @pipeline_next_index and advance the
+  # cursor. Returns `false` if the entries have just been compacted.
+  private def send_pipeline_batch : Bool
+    entries = next_batch
+    return false if entries.empty?
+    entries_end = entries.last.index
     @last_progress = Time.instant if @inflight.empty?
     @inflight << entries_end
     send_append_entries(@pipeline_next_index - 1, entries)
     @pipeline_next_index = entries_end + 1
+    true
+  end
+
+  private def next_batch : Array(Log::Entry)
+    limit = Math.min(@log.last_index, @pipeline_next_index + @config.max_entries_per_rpc.to_u64 - 1)
+    entries = [] of Log::Entry
+    bytes = 0
+    @log.each_in_range(@pipeline_next_index, limit) do |entry|
+      bytes += entry.data.size
+      break if bytes > MAX_BATCH_BYTES && !entries.empty?
+      entries << entry
+    end
+    entries
   end
 
   # Send an empty AppendEntries heartbeat anchored to the confirmed next_index.
@@ -210,7 +231,7 @@ class Raft::Node::Replicator
         done: is_done,
       )
 
-      @transport.send(@peer_id, msg)
+      @transport.deliver(@peer_id, msg)
       offset += chunk_len
 
       # Small yield to avoid blocking the scheduler
@@ -228,7 +249,7 @@ class Raft::Node::Replicator
         data: Bytes.empty,
         done: true,
       )
-      @transport.send(@peer_id, msg)
+      @transport.deliver(@peer_id, msg)
     end
   end
 end

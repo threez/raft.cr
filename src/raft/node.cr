@@ -37,6 +37,17 @@ class Raft::Node
   # Observable counters and state. See `Metrics`.
   getter metrics : Metrics
 
+  # Whether the node takes part in the cluster. `false` before `#start`, after
+  # `#stop` and after a failure, see `#error`.
+  getter? running : Bool
+  # The exception that made the node stop, e.g. from the state machine or the
+  # disk. The node cannot be started again. Create a new one, which recovers
+  # from the log.
+  getter error : Exception?
+
+  # Largest command accepted by `#propose`, in bytes.
+  MAX_COMMAND_SIZE = 64 * 1024 * 1024
+
   # Returns the ID of the current leader, or `nil` if unknown.
   # Alias for `#leader_id`.
   def leader : String?
@@ -88,6 +99,12 @@ class Raft::Node
     @inbox = Channel(NodeMessage).new(256)
     @rpc_inbox = Channel(RPC::Envelope).new(256)
     @running = false
+    @stopping = false
+    @stopped = Channel(Nil).new
+    @loop_fiber = nil.as(Fiber?)
+    @last_contact = Hash(String, Time::Instant).new
+    @last_quorum_check = Time.instant
+    @transport.node_id = @id
     @election_epoch = 0_u64
     @heartbeat_epoch = 0_u64
     @replicators = Hash(String, Replicator).new
@@ -135,8 +152,9 @@ class Raft::Node
   # Call `#stop` to shut down.
   def start : Nil
     return if @running
-    @running = true
+    raise Error::Shutdown.new("A stopped node cannot be started again") if @stopping
     @transport.start(@rpc_inbox)
+    @running = true
     spawn_rpc_bridge
     reset_election_timer
     spawn_event_loop
@@ -149,6 +167,8 @@ class Raft::Node
   # Called automatically when the number of applied entries since the last
   # snapshot exceeds `Config#snapshot_threshold`. Can also be called manually.
   def snapshot : Nil
+    # After a failure the state may not match `@last_applied`
+    raise Error::Shutdown.new("Node has failed", cause: @error) if @error
     take_snapshot(compact_to: @last_applied)
   end
 
@@ -167,17 +187,16 @@ class Raft::Node
 
   # Gracefully shuts down the node, stopping replicators and the transport.
   # Takes a final snapshot before stopping for fast recovery on restart.
+  #
+  # Waits until the event loop has finished. Raises if the final snapshot fails.
   def stop : Nil
     return unless @running
     @running = false
-    @rtt_monitor.try(&.stop)
-    stop_replicators
-    reject_pending_requests
-    snapshot if @last_applied > @last_snapshot_index
-    @transport.stop
-    @inbox.close
-    @rpc_inbox.close
-    LOGGER.info { "Node #{@id} stopped" }
+    request_stop
+    # The state machine may call this, but cannot wait for itself
+    return if Fiber.current == @loop_fiber
+    @stopped.receive?
+    @error.try { |ex| raise ex }
   end
 
   # Proposes a command to the cluster for replication.
@@ -185,30 +204,51 @@ class Raft::Node
   # Blocks the calling fiber until the command is committed by a majority
   # and applied to the state machine. Returns the state machine's response.
   #
-  # Raises `Error::NotLeader` if this node is not the current leader.
+  # Raises `Error::NotLeader` if this node is not the current leader, or stops
+  # being the leader. In the latter case the command may still be committed by
+  # the next leader, so make commands idempotent if you retry them.
   # Raises `Error::Shutdown` if the node has been stopped.
-  def propose(command : Bytes) : Bytes
-    raise Error::Shutdown.new("Node is shut down") unless @running
-    raise Error::NotLeader.new(@leader_id) unless @role.leader?
-
-    ch = Channel(ClientResponse).new(1)
-    @inbox.send(ClientRequest.new(command, ch))
-    response = ch.receive
-    raise Error::NotLeader.new(response.leader_hint) unless response.success?
-    response.data
+  # Raises `Error::Timeout` if there is no result after *timeout*.
+  # Raises `Error::CommandTooLarge` for more than `MAX_COMMAND_SIZE` bytes.
+  def propose(command : Bytes, timeout : Time::Span? = nil) : Bytes
+    if command.size > MAX_COMMAND_SIZE
+      raise Error::CommandTooLarge.new("Command of #{command.size} bytes exceeds #{MAX_COMMAND_SIZE}")
+    end
+    channel = Channel(ClientResponse).new(1)
+    submit(ClientRequest.new(command, channel), channel, timeout)
   end
 
   # Performs a linearizable read by confirming leadership via a quorum round,
   # then applying the read command directly to the state machine.
   #
-  # Raises `Error::NotLeader` if this node is not the current leader.
-  # Raises `Error::Shutdown` if the node has been stopped.
-  def read(command : Bytes) : Bytes
-    raise Error::Shutdown.new("Node is shut down") unless @running
+  # Raises the same errors as `#propose`.
+  def read(command : Bytes, timeout : Time::Span? = nil) : Bytes
+    propose(Bytes.empty, timeout)
+    @state_machine.apply(command)
+  end
+
+  # Hands *request* to the event loop and waits for the answer.
+  private def submit(request : NodeMessage, channel : Channel(ClientResponse), time : Time::Span?) : Bytes
+    raise Error::Shutdown.new("Node is shut down", cause: @error) unless @running
     raise Error::NotLeader.new(@leader_id) unless @role.leader?
 
-    propose(Bytes.empty)
-    @state_machine.apply(command)
+    begin
+      @inbox.send(request)
+    rescue Channel::ClosedError
+      raise Error::Shutdown.new("Node is shut down", cause: @error)
+    end
+
+    if time
+      select
+      when response = channel.receive
+      when timeout(time)
+        raise Error::Timeout.new("No result after #{time}")
+      end
+    else
+      response = channel.receive
+    end
+    return response.data if response.success?
+    raise(response.error || Error::NotLeader.new(response.leader_hint))
   end
 
   # Adds a new voting peer to the cluster.
@@ -223,8 +263,10 @@ class Raft::Node
   # Raises `Error::ConfigChange` if the peer already exists.
   # Raises `Error::NotLeader` if this node is not the leader, or stops being the
   # leader before the change is committed.
-  def add_peer(peer_id : String) : Nil
-    change_membership(:add_voter, peer_id)
+  # Raises `Error::Timeout` if the change is not committed after *timeout*. It
+  # may still be committed later.
+  def add_peer(peer_id : String, timeout : Time::Span? = nil) : Nil
+    change_membership(:add_voter, peer_id, timeout)
   end
 
   # Adds a new non-voting learner to the cluster and blocks until the change is
@@ -236,8 +278,8 @@ class Raft::Node
   #
   # Raises `Error::ConfigChange` if the peer already exists.
   # Raises `Error::NotLeader` like `add_peer`.
-  def add_learner(peer_id : String) : Nil
-    change_membership(:add_learner, peer_id)
+  def add_learner(peer_id : String, timeout : Time::Span? = nil) : Nil
+    change_membership(:add_learner, peer_id, timeout)
   end
 
   # Promotes a learner to a voting member and blocks until the change is
@@ -245,8 +287,8 @@ class Raft::Node
   #
   # Raises `Error::ConfigChange` if the peer is not a learner.
   # Raises `Error::NotLeader` like `add_peer`.
-  def promote_learner(peer_id : String) : Nil
-    change_membership(:promote, peer_id)
+  def promote_learner(peer_id : String, timeout : Time::Span? = nil) : Nil
+    change_membership(:promote, peer_id, timeout)
   end
 
   # Removes a peer (voter or learner) from the cluster and blocks until the
@@ -257,70 +299,124 @@ class Raft::Node
   #
   # Raises `Error::ConfigChange` if the peer does not exist or is the leader.
   # Raises `Error::NotLeader` like `add_peer`.
-  def remove_peer(peer_id : String) : Nil
-    change_membership(:remove, peer_id)
+  def remove_peer(peer_id : String, timeout : Time::Span? = nil) : Nil
+    change_membership(:remove, peer_id, timeout)
   end
 
-  private def change_membership(change : MembershipRequest::Change, peer_id : String) : Nil
-    raise Error::Shutdown.new("Node is shut down") unless @running
-    raise Error::NotLeader.new(@leader_id) unless @role.leader?
-
-    ch = Channel(ClientResponse).new(1)
-    @inbox.send(MembershipRequest.new(change, peer_id, ch))
-    response = ch.receive
-    return if response.success?
-    raise(response.error || Error::NotLeader.new(response.leader_hint))
+  private def change_membership(change : MembershipRequest::Change, peer_id : String, timeout : Time::Span?) : Nil
+    channel = Channel(ClientResponse).new(1)
+    submit(MembershipRequest.new(change, peer_id, channel), channel, timeout)
   end
 
   private def spawn_rpc_bridge : Nil
     spawn do
-      while @running
-        begin
-          msg = @rpc_inbox.receive
-          @inbox.send(msg) if @running
-        rescue Channel::ClosedError
-          break
-        end
-      end
+      loop { @inbox.send(@rpc_inbox.receive) }
+    rescue Channel::ClosedError
     end
   end
 
   private def spawn_event_loop : Nil
     spawn(name: "raft-node-#{@id}") do
-      while @running
-        begin
-          msg = @inbox.receive
-        rescue Channel::ClosedError
-          break
+      @loop_fiber = Fiber.current
+      begin
+        until @stopping
+          process_next(@inbox.receive)
         end
-
-        unless msg.is_a?(ClientRequest)
-          handle_message(msg)
-          next
-        end
-
-        # Drain all queued ClientRequests into a batch. Non-client messages
-        # (RPC envelopes, timer ticks) are deferred and processed first so
-        # that a concurrent step-down causes the whole batch to be rejected
-        # rather than appended under a stale term.
-        @batch_buf.clear
-        @deferred_buf.clear
-        @batch_buf << msg
-        loop do
-          select
-          when next_msg = @inbox.receive
-            if next_msg.is_a?(ClientRequest)
-              @batch_buf << next_msg
-            else
-              @deferred_buf << next_msg
-            end
-          else
-            break
-          end
-        end
-        @deferred_buf.each { |deferred_msg| handle_message(deferred_msg) }
-        handle_client_request_batch(@batch_buf)
+      rescue ex
+        fail(ex)
       end
+      shut_down
+    end
+  end
+
+  private def process_next(msg : NodeMessage) : Nil
+    return handle_message(msg) unless msg.is_a?(ClientRequest)
+
+    # Drain all queued ClientRequests into a batch. Non-client messages
+    # (RPC envelopes, timer ticks) are deferred and processed first so
+    # that a concurrent step-down causes the whole batch to be rejected
+    # rather than appended under a stale term.
+    @deferred_buf.clear
+    @batch_buf << msg
+    loop do
+      select
+      when next_msg = @inbox.receive
+        if next_msg.is_a?(ClientRequest)
+          @batch_buf << next_msg
+        else
+          @deferred_buf << next_msg
+        end
+      else
+        break
+      end
+    end
+    @deferred_buf.each { |deferred_msg| handle_message(deferred_msg) }
+    handle_client_request_batch(@batch_buf)
+    @batch_buf.clear
+  end
+
+  # Makes the node stop because of *ex*. It must not carry on: the state machine
+  # or the log may have done only half of the work.
+  private def fail(ex : Exception) : Nil
+    return if @error || @stopping
+    @error = ex
+    @running = false
+    LOGGER.error(exception: ex) { "Node #{@id} failed and stops" }
+    return if Fiber.current == @loop_fiber
+    request_stop
+  end
+
+  private def request_stop : Nil
+    @inbox.send(StopRequest.new)
+  rescue Channel::ClosedError
+    # stopped already
+  end
+
+  # The end of the event loop, whether by `#stop` or a failure.
+  private def shut_down : Nil
+    @stopping = true
+    @running = false
+    @rtt_monitor.try(&.stop)
+    stop_replicators
+    cancel_heartbeat_timer
+    cancel_election_timer
+    @role = Role::Follower
+    @metrics.role = "follower"
+    @leader_id = nil
+    reject_pending_requests(Error::Shutdown.new("Node is shut down", cause: @error))
+
+    begin
+      snapshot unless @error
+    rescue ex
+      @error = ex
+      LOGGER.error(exception: ex) { "Node #{@id} could not take the final snapshot" }
+    end
+    @transport.stop
+    @rpc_inbox.close
+    @inbox.close
+    reject_unprocessed_requests
+    LOGGER.info { "Node #{@id} stopped" }
+  ensure
+    @stopped.close
+  end
+
+  # Answers the requests that never made it into `@pending_requests`.
+  private def reject_unprocessed_requests : Nil
+    @batch_buf.each { |req| reject_unprocessed(req.response_channel) }
+    @batch_buf.clear
+    while msg = @inbox.receive?
+      case msg
+      when ClientRequest, MembershipRequest
+        reject_unprocessed(msg.response_channel)
+      end
+    end
+  end
+
+  private def reject_unprocessed(channel : Channel(ClientResponse)) : Nil
+    error = Error::Shutdown.new("Node is shut down", cause: @error)
+    select
+    when channel.send(ClientResponse.new(success: false, data: Bytes.empty, error: error))
+    else # already answered
     end
   end
 
@@ -342,6 +438,8 @@ class Raft::Node
       @role.leader? ? process_membership_changes : reject_pending_requests
     when TimerTick
       handle_timer(msg)
+    when StopRequest
+      @stopping = true
     end
   end
 
@@ -480,7 +578,8 @@ class Raft::Node
       # Learners and removed nodes must not participate in elections
       start_pre_vote if !@role.leader? && @voter
     when .heartbeat?
-      notify_replicators if @role.leader?
+      return unless @role.leader? && tick.epoch == @heartbeat_epoch
+      check_quorum
     end
   end
 end

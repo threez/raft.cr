@@ -179,17 +179,17 @@ module Raft::RPC
     end
   end
 
-  # HMAC-SHA256 challenge frame for connection authentication.
-  #
-  # Sent as the first TLV message on a new TCP connection. Both sides exchange
-  # a challenge and verify the peer holds the same cookie.
+  # Connection authentication frame, see `Transport::Handshake`.
   struct Handshake
-    # HMAC-SHA256 digest of the cookie and nonce (32 bytes).
+    # HMAC-SHA256 proof of knowing the cookie (32 bytes).
     getter hmac : Bytes
     # Random nonce (32 bytes).
     getter nonce : Bytes
 
-    def initialize(@hmac : Bytes, @nonce : Bytes)
+    # The node ID of the sender.
+    getter node_id : String
+
+    def initialize(@hmac : Bytes, @nonce : Bytes, @node_id : String = "")
     end
 
     def type : Type

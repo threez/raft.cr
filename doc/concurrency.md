@@ -123,6 +123,31 @@ latest membership in its log, committed or not, and returns to the previous one
 if the entry gets truncated. Snapshots start with the membership, so it survives
 compaction and overrides the `peers` given to `Node.new`.
 
+## Leadership Without a Majority
+
+On each heartbeat tick the leader checks when it last heard from each voter. If a
+majority has been silent for twice `election_timeout_max`, it steps down and answers all
+waiting proposals with `Error::NotLeader`. If the leader itself was too busy to
+process ticks, it skips the check once, because the responses are still queued.
+
+## TCP Sending
+
+`Transport#send` is called from the event loop and never blocks. The TCP transport
+has one fiber per peer that owns the outbound connection, fed by a queue of 256
+frames. `send` drops the message if the queue is full. The replicators send
+snapshot chunks with `Transport#deliver`, which waits for room instead.
+
+## Shutdown and Failures
+
+`Node#stop` asks the event loop to finish and waits for it. The loop answers all
+requests that are still waiting with `Error::Shutdown`, takes the final snapshot
+and stops the transport.
+
+An exception in the event loop or a replicator, e.g. from the state machine or a
+full disk, takes the same path without the snapshot, because the state may be
+inconsistent. The node then reports `running? == false` and the exception as
+`error`, and the other nodes elect a new leader.
+
 ## Client-Request Batching
 
 When the event-loop dequeues a `ClientRequest` it immediately attempts a
@@ -163,4 +188,5 @@ as the commit index advances in `apply_committed_entries`.
 | `max_inflight_rpcs` | 2 | Pipeline depth per replicator. Increase to 4–8 on high-RTT networks to overlap more network round-trips. |
 | `max_entries_per_rpc` | 100 | Max log entries per `AppendEntries` RPC. Increase for larger batches or high-throughput write workloads. |
 | `heartbeat_interval` | 50 ms | Sets the replication floor latency and the leader authority timeout. Lower values reduce commit latency but increase steady-state traffic. |
+| `election_timeout_min`, `election_timeout_max` | 150 ms, 300 ms | Must be well above the slowest `fsync` of the disk, because it blocks the event loop. Otherwise a stall triggers an election. |
 | `snapshot_threshold` | 1000 | Log entries between auto-snapshots. Lower values reduce replay time on restart; higher values reduce compaction overhead during normal operation. |

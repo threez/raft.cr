@@ -69,6 +69,11 @@ node.start
 # 3. Propose commands (leader only, blocks until committed)
 result = node.propose("SET key value".to_slice)
 
+# Without a timeout this waits as long as the node is the leader. After a timeout or
+# a lost leadership the command may still be committed, so retry only commands that
+# are idempotent.
+result = node.propose("SET key value".to_slice, timeout: 2.seconds)
+
 # 4. Linearizable read (confirms leadership, then reads locally)
 value = node.read("GET key".to_slice)
 
@@ -81,6 +86,13 @@ node.remove_peer("node-4")        # remove a voter or learner
 # 6. Shut down
 node.stop
 ```
+
+`StateMachine#apply` must not raise. If it does, or if the disk fails, the node stops
+and hands over to the other nodes. Check `node.running?` and `node.error` to restart
+the process in that case.
+
+The cookie authenticates the nodes, but the traffic is not encrypted. Use a trusted
+network or a tunnel.
 
 ### Learner Nodes
 

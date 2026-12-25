@@ -7,6 +7,8 @@ module Raft::Node::Leader
 
     @next_index = Hash(String, UInt64).new
     @match_index = Hash(String, UInt64).new
+    @last_contact.clear
+    @last_quorum_check = Time.instant
     update_replicators
     append_noop_entry
     notify_replicators
@@ -64,6 +66,7 @@ module Raft::Node::Leader
     return unless @role.leader? && msg.term == @current_term
     replicator = @replicators[from]?
     return unless replicator
+    @last_contact[from] = Time.instant
 
     if msg.success?
       confirm_replicated(from, replicator, msg.match_index)
@@ -110,10 +113,10 @@ module Raft::Node::Leader
 
   private def handle_install_snapshot_response(from : String, msg : RPC::InstallSnapshotResponse) : Nil
     return unless @role.leader? && msg.term == @current_term
-    return if msg.last_included_index == 0_u64
-    if replicator = @replicators[from]?
-      confirm_replicated(from, replicator, msg.last_included_index)
-    end
+    return unless replicator = @replicators[from]?
+    @last_contact[from] = Time.instant
+    return if msg.last_included_index == 0_u64 # not complete yet
+    confirm_replicated(from, replicator, msg.last_included_index)
   end
 
   private def resolve_pending(index : UInt64, result : Bytes) : Nil
@@ -129,12 +132,38 @@ module Raft::Node::Leader
     end
   end
 
-  private def reject_pending_requests : Nil
+  # Steps down if a majority has been silent for two election timeouts, so that
+  # a short stall of the peers, e.g. a slow disk, is no reason. Otherwise
+  # a partitioned leader would keep its clients waiting, while the majority may
+  # have elected another one.
+  private def check_quorum : Nil
+    now = Time.instant
+    # If this node itself was busy, the responses are still in the inbox
+    stalled = now - @last_quorum_check > @config.election_timeout_min.milliseconds
+    @last_quorum_check = now
+    if stalled
+      @last_contact.transform_values! { now }
+      return
+    end
+
+    limit = (2 * @config.election_timeout_max).milliseconds
+    active = 1 + @voters.count { |voter| (contact = @last_contact[voter]?) && now - contact <= limit }
+    return if active >= quorum_size
+
+    LOGGER.warn { "Node #{@id} lost contact to the majority, stepping down (term=#{@current_term})" }
+    @leader_id = nil
+    become_follower
+  end
+
+  # Answers all requests that wait for a commit, with *error* or else with
+  # `Error::NotLeader`.
+  private def reject_pending_requests(error : Error? = nil) : Nil
+    response = ClientResponse.new(success: false, data: Bytes.empty, leader_hint: @leader_id, error: error)
     while req = @membership_requests.shift?
-      req.response_channel.send(ClientResponse.new(success: false, data: Bytes.empty, leader_hint: @leader_id))
+      req.response_channel.send(response)
     end
     while req = @pending_requests.shift?
-      req.channel.send(ClientResponse.new(success: false, data: Bytes.empty, leader_hint: @leader_id))
+      req.channel.send(response)
     end
   end
 
@@ -155,12 +184,14 @@ module Raft::Node::Leader
       @replicators.delete(peer).try(&.stop)
       @next_index.delete(peer)
       @match_index.delete(peer)
+      @last_contact.delete(peer)
     end
 
     current.each do |peer|
       next if @replicators.has_key?(peer)
       @next_index[peer] = @log.last_index + 1
       @match_index[peer] = 0_u64
+      @last_contact[peer] = Time.instant
       replicator = Replicator.new(
         peer_id: peer,
         node_id: @id,
@@ -170,6 +201,7 @@ module Raft::Node::Leader
         next_index: @next_index,
         commit_index: pointerof(@commit_index),
         config: @config,
+        on_error: ->(ex : Exception) { fail(ex) },
       )
       @replicators[peer] = replicator
       replicator.start
@@ -184,9 +216,10 @@ module Raft::Node::Leader
       while @running && epoch == @heartbeat_epoch
         sleep @config.heartbeat_interval.milliseconds
         if @running && epoch == @heartbeat_epoch
-          notify_replicators
+          @inbox.send(TimerTick.new(TimerTick::Kind::Heartbeat, epoch))
         end
       end
+    rescue Channel::ClosedError
     end
   end
 

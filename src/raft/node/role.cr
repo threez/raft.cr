@@ -69,7 +69,12 @@ class Raft::Node
   # :nodoc:
   record PendingRequest, index : UInt64, channel : Channel(ClientResponse)
 
+  # Asks the event loop to shut down.
+  # :nodoc:
+  struct StopRequest
+  end
+
   # Union of all message types the node event loop processes.
   # :nodoc:
-  alias NodeMessage = RPC::Envelope | ClientRequest | MembershipRequest | TimerTick
+  alias NodeMessage = RPC::Envelope | ClientRequest | MembershipRequest | TimerTick | StopRequest
 end

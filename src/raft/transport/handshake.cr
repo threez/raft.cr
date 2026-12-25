@@ -3,90 +3,97 @@ require "openssl/hmac"
 # Mutual HMAC-SHA256 cookie authentication for TCP connections.
 #
 # Uses standard TLV framing (type `0x00` for handshake, `0xFF` for error).
-# Both sides exchange a challenge frame and verify the peer holds the same
-# cookie. The responder's HMAC is bound to the initiator's nonce, preventing
-# replay attacks.
 #
 # Protocol flow:
-# 1. Initiator sends `Handshake(HMAC(cookie, nonce_i), nonce_i)`
-# 2. Responder verifies initiator's HMAC
-# 3. Responder sends `Handshake(HMAC(cookie, nonce_i || nonce_r), nonce_r)`
-# 4. Initiator verifies responder's HMAC using both nonces
-# 5. Both sides are now authenticated — normal TLV messages follow
+# 1. Initiator sends its ID and a random nonce
+# 2. Responder sends its ID, a random nonce and its proof
+# 3. Initiator verifies it and sends its own proof
+# 4. Responder verifies that
+#
+# A proof is an HMAC over the role of the sender, both nonces and both IDs. Each
+# side contributes a fresh nonce, so recorded frames are useless in another
+# connection, and the role prevents sending a proof back to its creator.
+#
+# The handshake protects neither the confidentiality nor the integrity of the
+# messages that follow. Use a trusted network or a tunnel.
 module Raft::Transport::Handshake
   # Size of the random nonce in bytes.
   NONCE_SIZE = 32
   # Size of the HMAC-SHA256 digest in bytes.
   HMAC_SIZE = 32
+  # Largest frame accepted from a peer that is not authenticated yet.
+  MAX_FRAME_SIZE = 1024
 
-  # Performs the initiator side of the handshake.
+  private INITIATOR = 1_u8
+  private RESPONDER = 2_u8
+  private NO_PROOF  = Bytes.new(HMAC_SIZE)
+  private NO_NONCE  = Bytes.new(NONCE_SIZE)
+
+  # Performs the initiator side of the handshake and returns the ID of the
+  # responder.
   #
-  # Sends a TLV Handshake challenge, then verifies the responder's challenge
-  # which must be bound to the initiator's nonce (replay protection).
-  # Raises `Error::AuthenticationFailed` if the responder's HMAC is invalid
+  # Raises `Error::AuthenticationFailed` if the responder's proof is invalid
   # or if the responder sends an error frame.
-  def self.initiate(io : IO, cookie : String) : Nil
+  def self.initiate(io : IO, cookie : String, node_id : String = "") : String
     nonce = Random::Secure.random_bytes(NONCE_SIZE)
-    hmac = OpenSSL::HMAC.digest(:sha256, cookie, nonce)
-    RPC::Codec.encode(RPC::Handshake.new(hmac: hmac, nonce: nonce), io)
-    io.flush
+    write(io, RPC::Handshake.new(hmac: NO_PROOF, nonce: nonce, node_id: node_id))
 
-    verify_response!(io, cookie, nonce)
+    answer = read(io)
+    nonces = {nonce, answer.nonce}
+    ids = {node_id, answer.node_id}
+    verify!(io, answer.hmac, proof(cookie, RESPONDER, nonces, ids))
+
+    hmac = proof(cookie, INITIATOR, nonces, ids)
+    write(io, RPC::Handshake.new(hmac: hmac, nonce: NO_NONCE, node_id: node_id))
+    answer.node_id
   end
 
-  # Performs the responder side of the handshake.
+  # Performs the responder side of the handshake and returns the ID of the
+  # initiator.
   #
-  # Verifies the initiator's TLV Handshake challenge, then sends its own
-  # response with HMAC bound to the initiator's nonce (replay protection).
-  # Raises `Error::AuthenticationFailed` if the initiator's HMAC is invalid.
-  # Sends a TLV ErrorMessage frame before raising.
-  def self.respond(io : IO, cookie : String) : Nil
-    initiator_nonce = verify_challenge!(io, cookie)
-
+  # Raises `Error::AuthenticationFailed` if the initiator's proof is invalid
+  # or if the initiator sends an error frame.
+  def self.respond(io : IO, cookie : String, node_id : String = "") : String
+    hello = read(io)
     nonce = Random::Secure.random_bytes(NONCE_SIZE)
-    # Bind response HMAC to initiator's nonce — prevents replay
-    hmac_data = Bytes.new(NONCE_SIZE * 2)
-    initiator_nonce.copy_to(hmac_data[0, NONCE_SIZE])
-    nonce.copy_to(hmac_data[NONCE_SIZE, NONCE_SIZE])
-    hmac = OpenSSL::HMAC.digest(:sha256, cookie, hmac_data)
-    RPC::Codec.encode(RPC::Handshake.new(hmac: hmac, nonce: nonce), io)
+    nonces = {hello.nonce, nonce}
+    ids = {hello.node_id, node_id}
+    hmac = proof(cookie, RESPONDER, nonces, ids)
+    write(io, RPC::Handshake.new(hmac: hmac, nonce: nonce, node_id: node_id))
+
+    verify!(io, read(io).hmac, proof(cookie, INITIATOR, nonces, ids))
+    hello.node_id
+  end
+
+  # *nonces* and *ids* are those of the initiator, then those of the responder.
+  private def self.proof(cookie : String, role : UInt8, nonces : {Bytes, Bytes}, ids : {String, String}) : Bytes
+    data = IO::Memory.new
+    data.write_byte(role)
+    nonces.each { |nonce| data.write(nonce) }
+    ids.each do |id|
+      data.write_bytes(id.bytesize.to_u32, IO::ByteFormat::BigEndian)
+      data.write(id.to_slice)
+    end
+    OpenSSL::HMAC.digest(:sha256, cookie, data.to_slice)
+  end
+
+  private def self.verify!(io : IO, actual : Bytes, expected : Bytes) : Nil
+    return if constant_time_eq?(actual, expected)
+    write(io, RPC::ErrorMessage.new("authentication failed"))
+    raise Raft::Error::AuthenticationFailed.new
+  end
+
+  # Encodes first and writes then, so that a slow peer does not hold the lock of
+  # the shared encode buffer.
+  private def self.write(io : IO, message : RPC::Message) : Nil
+    io.write(RPC::Codec.encode(message))
     io.flush
   end
 
-  # Verifies the initiator's challenge and returns its nonce.
-  protected def self.verify_challenge!(io : IO, cookie : String) : Bytes
-    msg = RPC::Codec.decode(io)
-
-    case msg
+  private def self.read(io : IO) : RPC::Handshake
+    case msg = RPC::Codec.decode(io, max_size: MAX_FRAME_SIZE)
     when RPC::Handshake
-      expected_hmac = OpenSSL::HMAC.digest(:sha256, cookie, msg.nonce)
-      unless constant_time_eq?(msg.hmac, expected_hmac)
-        RPC::Codec.encode(RPC::ErrorMessage.new("authentication failed"), io)
-        io.flush
-        raise Raft::Error::AuthenticationFailed.new
-      end
-      msg.nonce
-    when RPC::ErrorMessage
-      raise Raft::Error::AuthenticationFailed.new(msg.message)
-    else
-      raise Raft::Error::AuthenticationFailed.new("unexpected message during handshake")
-    end
-  end
-
-  # Verifies the responder's response, which must include a valid HMAC
-  # bound to the initiator's nonce.
-  protected def self.verify_response!(io : IO, cookie : String, initiator_nonce : Bytes) : Nil
-    msg = RPC::Codec.decode(io)
-
-    case msg
-    when RPC::Handshake
-      hmac_data = Bytes.new(NONCE_SIZE * 2)
-      initiator_nonce.copy_to(hmac_data[0, NONCE_SIZE])
-      msg.nonce.copy_to(hmac_data[NONCE_SIZE, NONCE_SIZE])
-      expected_hmac = OpenSSL::HMAC.digest(:sha256, cookie, hmac_data)
-      unless constant_time_eq?(msg.hmac, expected_hmac)
-        raise Raft::Error::AuthenticationFailed.new
-      end
+      msg
     when RPC::ErrorMessage
       raise Raft::Error::AuthenticationFailed.new(msg.message)
     else

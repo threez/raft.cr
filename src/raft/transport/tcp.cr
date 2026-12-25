@@ -1,16 +1,62 @@
 require "socket"
 
-# TCP transport with TLV framing, HMAC-SHA256 authentication, and connection pooling.
+# TCP transport with TLV framing and HMAC-SHA256 authentication.
 #
-# Maintains one persistent TCP connection per peer, lazily established on the
-# first `send`. Failed connections are retried with exponential backoff
-# (100ms initial, doubling up to 10s). Inbound connections are authenticated
-# via `Transport::Handshake` before any messages are exchanged.
+# For each peer, one fiber owns the outbound connection. It connects when there
+# is something to send, and retries with exponential backoff (100ms initial,
+# doubling up to 10s). `#send` only queues the message, so an unreachable peer
+# does not hold up the node.
+#
+# Connections are authenticated via `Transport::Handshake`, which also tells
+# both sides the node ID of the other. Peers may thus share an address, or
+# connect from a different one than they listen on.
 class Raft::Transport::TCP < Raft::Transport
-  @inbox : Channel(RPC::Envelope)?
-
+  # :nodoc:
+  LOGGER = ::Log.for("raft.transport")
   # :nodoc:
   SEND_BUFFER_SIZE = 256
+  # :nodoc:
+  CONNECT_TIMEOUT = 5.seconds
+  # :nodoc:
+  WRITE_TIMEOUT = 10.seconds
+  # :nodoc:
+  MIN_BACKOFF = 100.milliseconds
+  # :nodoc:
+  MAX_BACKOFF = 10.seconds
+
+  # The outbound side of a peer. Everything but the queue belongs to its fiber.
+  private class Peer
+    getter id : String
+    getter queue = Channel(Bytes).new(SEND_BUFFER_SIZE)
+    property socket : TCPSocket?
+    @backoff : Time::Span = MIN_BACKOFF
+    @retry_at : Time::Instant?
+
+    def initialize(@id : String)
+    end
+
+    def backing_off? : Bool
+      (retry_at = @retry_at) ? Time.instant < retry_at : false
+    end
+
+    def connect_failed : Nil
+      @retry_at = Time.instant + @backoff
+      @backoff = {@backoff * 2, MAX_BACKOFF}.min
+    end
+
+    # Also called when the peer connects to us, as it must be up again.
+    def reset_backoff : Nil
+      @retry_at = nil
+      @backoff = MIN_BACKOFF
+    end
+
+    def disconnect : Nil
+      socket = @socket
+      @socket = nil
+      socket.close if socket
+    rescue IO::Error
+    end
+  end
 
   # Creates a new TCP transport.
   #
@@ -21,13 +67,11 @@ class Raft::Transport::TCP < Raft::Transport
   def initialize(@bind_address : String, @port : Int32,
                  @peer_addresses : Hash(String, {String, Int32}),
                  @cookie : String)
-    @connections = Hash(String, TCPSocket).new
-    @send_channels = Hash(String, Channel(Bytes)).new
-    @connection_mutex = Mutex.new
+    @peers = Hash(String, Peer).new
+    @inbound = Set(TCPSocket).new
+    @mutex = Mutex.new
     @server = nil.as(TCPServer?)
     @running = false
-    @backoff = Hash(String, Time::Span).new
-    @last_attempt = Hash(String, Time).new
   end
 
   # Returns the actual port the server is listening on.
@@ -38,144 +82,126 @@ class Raft::Transport::TCP < Raft::Transport
   end
 
   def start(inbox : Channel(RPC::Envelope)) : Nil
-    @running = true
-    @inbox = inbox
     server = TCPServer.new(@bind_address, @port)
     @server = server
-    spawn accept_loop(server, inbox)
+    @running = true
+    spawn(name: "tcp-accept-#{node_id}") { accept_loop(server, inbox) }
   end
 
   def send(peer_id : String, message : RPC::Message) : Nil
-    return unless @running
-    ch = @send_channels[peer_id]?
-    unless ch
-      get_or_connect(peer_id)
-      ch = @send_channels[peer_id]?
-    end
-    return unless ch
-    # Encode using the shared codec (mutex protected) — frame is a fresh Bytes
+    return unless peer = peer_for(peer_id)
     frame = RPC::Codec.encode(message)
-    ch.send(frame)
+    select
+    when peer.queue.send(frame)
+    else # the peer is too slow or unreachable
+    end
+  rescue Channel::ClosedError
+  end
+
+  def deliver(peer_id : String, message : RPC::Message) : Nil
+    return unless peer = peer_for(peer_id)
+    peer.queue.send(RPC::Codec.encode(message))
+  rescue Channel::ClosedError
   end
 
   def stop : Nil
     @running = false
     @server.try(&.close)
-    @connection_mutex.synchronize do
-      @send_channels.each_value(&.close)
-      @send_channels.clear
-      @connections.each_value do |sock|
-        sock.close rescue nil
+    @mutex.synchronize do
+      @peers.each_value do |peer|
+        peer.queue.close
+        peer.disconnect
       end
-      @connections.clear
+      @peers.clear
+      @inbound.each { |socket| socket.close rescue nil }
+      @inbound.clear
     end
   end
 
   private def accept_loop(server : TCPServer, inbox : Channel(RPC::Envelope)) : Nil
-    loop do
-      break unless @running
+    while @running
       begin
         socket = server.accept
         spawn handle_inbound(socket, inbox)
-      rescue IO::Error
+      rescue ex : IO::Error
         break unless @running
+        LOGGER.warn(exception: ex) { "Node #{node_id} cannot accept a connection" }
+        sleep 100.milliseconds # e.g. out of file descriptors
       end
     end
   end
 
   private def handle_inbound(socket : TCPSocket, inbox : Channel(RPC::Envelope)) : Nil
-    Handshake.respond(socket, @cookie)
-    # Identify peer by matching the remote address to known peers
-    peer_id = identify_peer(socket) || "unknown"
+    @mutex.synchronize { @inbound << socket }
+    return unless @running
+
+    socket.tcp_nodelay = true
+    socket.keepalive = true
+    socket.read_timeout = CONNECT_TIMEOUT
+    socket.write_timeout = CONNECT_TIMEOUT
+    peer_id = Handshake.respond(socket, @cookie, node_id)
+    socket.read_timeout = nil
+    @mutex.synchronize { @peers[peer_id]?.try(&.reset_backoff) }
+
     loop do
-      msg = RPC::Codec.decode(socket)
-      inbox.send(RPC::Envelope.new(from: peer_id, message: msg))
+      inbox.send(RPC::Envelope.new(from: peer_id, message: RPC::Codec.decode(socket)))
     end
-  rescue Raft::Error::AuthenticationFailed
-    socket.close rescue nil
-  rescue IO::Error | Raft::Error
+  rescue Channel::ClosedError
+  rescue ex : IO::Error | Raft::Error
+    LOGGER.debug { "Node #{node_id} closes connection from #{peer_id || "unauthenticated peer"}: #{ex.message}" }
+  ensure
+    @mutex.synchronize { @inbound.delete(socket) }
     socket.close rescue nil
   end
 
-  private def identify_peer(socket : TCPSocket) : String?
-    remote = socket.remote_address
-    @peer_addresses.each do |peer_id, addr|
-      host, _port = addr
-      if remote.address == host || host == "127.0.0.1" || host == "0.0.0.0" || host == "localhost"
-        return peer_id
+  private def peer_for(peer_id : String) : Peer?
+    @mutex.synchronize do
+      return unless @running
+      if peer = @peers[peer_id]?
+        return peer
       end
+      return unless @peer_addresses.has_key?(peer_id)
+      peer = Peer.new(peer_id)
+      @peers[peer_id] = peer
+      spawn(name: "tcp-sender-#{peer_id}") { sender_loop(peer) }
+      peer
     end
-    nil
   end
 
-  private def get_or_connect(peer_id : String) : TCPSocket?
-    @connection_mutex.synchronize do
-      if socket = @connections[peer_id]?
-        return socket unless socket.closed?
-        @connections.delete(peer_id)
-        @send_channels.delete(peer_id).try(&.close)
-      end
-
-      return if should_back_off?(peer_id)
-
+  private def sender_loop(peer : Peer) : Nil
+    while frame = peer.queue.receive?
+      socket = peer.socket || connect(peer)
+      next unless socket # drop it, so that the queue does not fill up
       begin
-        addr = @peer_addresses[peer_id]?
-        return unless addr
-        host, port = addr
-        socket = TCPSocket.new(host, port, connect_timeout: 5.seconds)
-        socket.tcp_nodelay = true
-        Handshake.initiate(socket, @cookie)
-        @connections[peer_id] = socket
-        ch = Channel(Bytes).new(SEND_BUFFER_SIZE)
-        @send_channels[peer_id] = ch
-        spawn_sender(peer_id, socket, ch)
-        reset_backoff(peer_id)
-        socket
-      rescue
-        record_failure(peer_id)
-        nil
-      end
-    end
-  end
-
-  private def close_connection(peer_id : String) : Nil
-    @connection_mutex.synchronize do
-      @send_channels.delete(peer_id).try(&.close)
-      if socket = @connections.delete(peer_id)
-        socket.close rescue nil
-      end
-    end
-  end
-
-  private def spawn_sender(peer_id : String, socket : TCPSocket, ch : Channel(Bytes)) : Nil
-    spawn(name: "tcp-sender-#{peer_id}") do
-      loop do
-        frame = ch.receive
         socket.write(frame)
         socket.flush
+      rescue ex : IO::Error
+        LOGGER.debug { "Node #{node_id} lost connection to #{peer.id}: #{ex.message}" }
+        peer.disconnect
       end
-    rescue Channel::ClosedError
-    rescue IO::Error
-      close_connection(peer_id)
     end
+  ensure
+    peer.disconnect
   end
 
-  private def should_back_off?(peer_id : String) : Bool
-    if last = @last_attempt[peer_id]?
-      delay = @backoff[peer_id]? || 100.milliseconds
-      return Time.utc - last < delay
+  private def connect(peer : Peer) : TCPSocket?
+    return if peer.backing_off?
+    host, port = @peer_addresses[peer.id]
+    socket = TCPSocket.new(host, port, connect_timeout: CONNECT_TIMEOUT)
+    socket.tcp_nodelay = true
+    socket.keepalive = true
+    socket.read_timeout = CONNECT_TIMEOUT
+    socket.write_timeout = WRITE_TIMEOUT
+    actual_id = Handshake.initiate(socket, @cookie, node_id)
+    unless actual_id == peer.id
+      raise Error::ConnectionFailed.new("#{host}:#{port} is node #{actual_id.inspect}")
     end
-    false
-  end
-
-  private def record_failure(peer_id : String) : Nil
-    @last_attempt[peer_id] = Time.utc
-    current = @backoff[peer_id]? || 100.milliseconds
-    @backoff[peer_id] = {current * 2, 10.seconds}.min
-  end
-
-  private def reset_backoff(peer_id : String) : Nil
-    @backoff.delete(peer_id)
-    @last_attempt.delete(peer_id)
+    peer.reset_backoff
+    peer.socket = socket
+  rescue ex : IO::Error | Raft::Error
+    LOGGER.warn { "Node #{node_id} cannot connect to #{peer.id}: #{ex.message}" }
+    socket.try(&.close) rescue nil
+    peer.connect_failed
+    nil
   end
 end
