@@ -24,6 +24,7 @@ class Raft::Node
   include Candidate  # :nodoc:
   include Leader     # :nodoc:
   include Membership # :nodoc:
+  include Requests   # :nodoc:
 
   # :nodoc:
   LOGGER = ::Log.for("raft.node")
@@ -252,6 +253,36 @@ class Raft::Node
     submit(ClientRequest.new(Bytes.empty, channel, read: command), channel, timeout)
   end
 
+  # Sets the block that answers `#request` when this node is the leader. It gets
+  # the ID of the asking node and the data, and returns the answer.
+  #
+  # Set it on all nodes, since each can become the leader, and before `#start`.
+  # Each request runs in its own fiber, so the block may wait, e.g. in `#propose`.
+  # If it raises, `#request` raises `Error::RequestFailed` with the message.
+  def on_request(&block : String, Bytes -> Bytes) : Nil
+    @request_handler = block
+  end
+
+  # Sends *data* to the leader and returns the answer of its `#on_request` block.
+  #
+  # Works on every node. On the leader itself, the block is called directly.
+  # Nothing is replicated or repeated; the block can use `#propose` for that.
+  #
+  # Raises `Error::NotLeader` if there is no known leader, or the asked node is
+  # no longer the leader. The block has then not run, unless it raised this itself.
+  # Raises `Error::RequestFailed` if the block raised.
+  # Raises `Error::Timeout` if there is no answer after *timeout*, and
+  # `Error::Shutdown` if this node stops. The block may still have run.
+  # Raises `Error::CommandTooLarge` for more than `MAX_COMMAND_SIZE` bytes.
+  #
+  # All nodes need version 0.5.0 or newer. Older ones close the connection.
+  def request(data : Bytes, timeout : Time::Span = 5.seconds) : Bytes
+    if data.size > MAX_COMMAND_SIZE
+      raise Error::CommandTooLarge.new("Request of #{data.size} bytes exceeds #{MAX_COMMAND_SIZE}")
+    end
+    send_request(data, timeout)
+  end
+
   # Hands *request* to the event loop and waits for the answer.
   private def submit(request : NodeMessage, channel : Channel(ClientResponse), time : Time::Span?) : Bytes
     raise Error::Shutdown.new("Node is shut down", cause: @error) unless @running
@@ -409,6 +440,7 @@ class Raft::Node
     @metrics.role = "follower"
     @leader_id = nil
     reject_pending_requests(Error::Shutdown.new("Node is shut down", cause: @error))
+    reject_open_requests
 
     begin
       snapshot unless @error
@@ -451,10 +483,11 @@ class Raft::Node
     case msg
     when RPC::Envelope
       rpc = msg.message
-      # PreVote/Handshake/Error messages should NOT trigger step-down
+      # Messages without a term, and pre-votes, should NOT trigger step-down
       unless rpc.is_a?(RPC::PreVote) || rpc.is_a?(RPC::PreVoteResponse) ||
              rpc.is_a?(RPC::Handshake) || rpc.is_a?(RPC::ErrorMessage) ||
-             rpc.is_a?(RPC::Ping) || rpc.is_a?(RPC::Pong) || rpc.is_a?(RPC::ConfigUpdate)
+             rpc.is_a?(RPC::Ping) || rpc.is_a?(RPC::Pong) || rpc.is_a?(RPC::ConfigUpdate) ||
+             rpc.is_a?(RPC::Request) || rpc.is_a?(RPC::Response)
         check_term(rpc)
       end
       dispatch_rpc(msg.from, rpc)
@@ -494,6 +527,8 @@ class Raft::Node
     when RPC::Ping                    then @transport.send(from, RPC::Pong.new(sequence: msg.sequence))
     when RPC::Pong                    then @rtt_monitor.try(&.record_pong(from, msg.sequence))
     when RPC::ConfigUpdate            then handle_config_update(msg)
+    when RPC::Request                 then handle_request(from, msg)
+    when RPC::Response                then handle_response(msg)
     when RPC::Handshake               then nil # consumed during connection setup
     when RPC::ErrorMessage            then nil # consumed during connection setup
     end

@@ -156,6 +156,17 @@ module Raft::RPC
       io.write_bytes(msg.election_timeout_max, FORMAT)
     end
 
+    private def self.encode_payload(msg : Request, io : IO) : Nil
+      io.write_bytes(msg.id, FORMAT)
+      write_bytes_field(io, msg.data)
+    end
+
+    private def self.encode_payload(msg : Response, io : IO) : Nil
+      io.write_bytes(msg.id, FORMAT)
+      io.write_byte(msg.status.value)
+      write_bytes_field(io, msg.data)
+    end
+
     private def self.encode_payload(msg : ErrorMessage, io : IO) : Nil
       write_string(io, msg.message)
     end
@@ -229,6 +240,14 @@ module Raft::RPC
           heartbeat_interval: io.read_bytes(Int32, FORMAT),
           election_timeout_min: io.read_bytes(Int32, FORMAT),
           election_timeout_max: io.read_bytes(Int32, FORMAT),
+        )
+      in .request?
+        Request.new(id: io.read_bytes(UInt64, FORMAT), data: read_bytes_field(io))
+      in .response?
+        Response.new(
+          id: io.read_bytes(UInt64, FORMAT),
+          status: Response::Status.from_value(io.read_bytes(UInt8, FORMAT)),
+          data: read_bytes_field(io),
         )
       in .error?
         ErrorMessage.new(message: read_string(io))
