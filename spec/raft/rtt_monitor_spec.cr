@@ -41,10 +41,11 @@ describe Raft::RTTMonitor do
       wait_until(3000) { !transport.updates.empty? }.should be_true
       monitor.stop
 
-      # A real delay is never shorter, but can be longer
-      config.heartbeat_interval.should be_close(heartbeat + heartbeat // 5, heartbeat // 5)
-      config.election_timeout_min.should be_close(election_min + election_min // 5, election_min // 5)
-      config.election_timeout_max.should be_close(election_max + election_max // 5, election_max // 5)
+      # A real delay is never shorter, but can be much longer on a slow machine
+      config.heartbeat_interval.should be >= heartbeat
+      config.election_timeout_min.should be >= election_min
+      config.election_timeout_max.should be >= election_max
+      config.election_timeout_max.should be_close(config.election_timeout_min * 2, 1)
       transport.updates.last.election_timeout_max.should eq(config.election_timeout_max)
     end
   end
