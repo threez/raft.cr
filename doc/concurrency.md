@@ -52,12 +52,14 @@ Before incrementing its term and sending `RequestVote`, a node first runs a
 1. Election timer fires → `start_pre_vote` sends `PreVote` RPCs with the
    *speculative* next term (current + 1), but does NOT actually increment.
 2. Peers respond based on log up-to-date checks, without updating their own state.
+   They refuse while they lead or have recently heard from the leader.
 3. If a majority grants pre-vote → `start_election` runs the real election
    (now safe to increment term).
 4. If pre-vote fails (e.g., node is partitioned) → term stays the same.
 
 This prevents partitioned nodes from inflating their terms, which would
-disrupt the cluster leader when the partition heals.
+disrupt the cluster leader when the partition heals. It also keeps a node that
+only lost its own connection to the leader from replacing it.
 
 ## Leader Replication Fibers
 

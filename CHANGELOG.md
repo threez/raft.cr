@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-27
+
+### Fixed
+
+- A node that lost only its own connection to the leader started elections and
+  won them, as the other nodes granted its pre-votes. The leadership then went
+  back and forth until the connection was restored. Nodes now refuse pre-votes
+  while they hear from the leader.
+- `Node#stop` called by the state machine blocked the node forever if its inbox
+  was full.
+
 ## [0.5.0] - 2026-12-25
 
 ### Added

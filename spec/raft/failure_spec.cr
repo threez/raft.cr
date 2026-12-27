@@ -11,6 +11,20 @@ private class FragileMachine < TestStateMachine
   end
 end
 
+# Stops its node with the first command, after giving others time to fill the inbox.
+private class StoppingMachine < TestStateMachine
+  property node : Raft::Node?
+
+  def apply(command : Bytes) : Bytes
+    if node = @node
+      @node = nil
+      sleep 50.milliseconds
+      node.stop
+    end
+    super
+  end
+end
+
 private def config : Raft::Config
   Raft::Config.new(election_timeout_min: 60, election_timeout_max: 120, heartbeat_interval: 20)
 end
@@ -140,6 +154,37 @@ describe "Raft failure handling" do
     leader.role.leader?.should be_true
     leader.metrics.term.should eq(term)
     cluster.stop
+  end
+
+  it "does not replace a leader that the majority still hears" do
+    cluster = TestCluster.new(3)
+    cluster.start
+    leader = cluster.wait_for_leader
+    leader.propose("x".to_slice)
+    sleep 100.milliseconds
+    term = leader.metrics.term
+    # Only the link between the leader and one follower is down
+    follower = cluster.nodes.find! { |node| node != leader }
+    Raft::Transport::InMemory.partition(leader.id, follower.id)
+    sleep 1.second
+    leader.role.leader?.should be_true
+    leader.metrics.term.should eq(term)
+    cluster.stop
+  end
+
+  it "stops from within the state machine even if the inbox is full" do
+    machine = StoppingMachine.new
+    node = solo(machine)
+    machine.node = node
+    400.times do
+      spawn do
+        node.propose("x".to_slice)
+      rescue Raft::Error
+      end
+    end
+    wait_until { !node.running? }.should be_true
+    # The event loop is done once the final snapshot has been taken
+    wait_until { node.metrics.snapshots_taken == 1 }.should be_true
   end
 
   it "gives up a proposal after the timeout" do

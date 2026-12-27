@@ -38,6 +38,7 @@ module Raft::Node::Follower
   # Accepts *leader_id* as the leader of the current term.
   private def follow(leader_id : String) : Nil
     @leader_id = leader_id
+    @leader_contact = Time.instant
     @pre_vote_active = false
     become_follower unless @role.follower?
     reset_election_timer
@@ -112,14 +113,24 @@ module Raft::Node::Follower
 
   private def handle_pre_vote(msg : RPC::PreVote) : Nil
     # Pre-vote: grant if candidate's speculative term >= our term
-    # AND candidate log is at least as up-to-date as ours.
+    # AND candidate log is at least as up-to-date as ours
+    # AND there is no working leader. A node that only lost its own connection to
+    # the leader would otherwise replace it, and then the old leader the new one.
     # Does NOT update voted_for or reset election timer.
-    grant = msg.term >= @current_term && log_up_to_date?(msg.last_log_term, msg.last_log_index)
+    grant = msg.term >= @current_term && !leader_alive? && log_up_to_date?(msg.last_log_term, msg.last_log_index)
 
     @transport.send(msg.candidate_id, RPC::PreVoteResponse.new(
       term: @current_term,
       vote_granted: grant,
     ))
+  end
+
+  # Whether this node leads, or heard from the leader within the shortest time after
+  # which it could start an election itself.
+  private def leader_alive? : Bool
+    return true if @role.leader?
+    return false unless @leader_id && (contact = @leader_contact)
+    Time.instant - contact < @config.election_timeout_min.milliseconds
   end
 
   # Collects the chunks of a snapshot and installs it when complete.

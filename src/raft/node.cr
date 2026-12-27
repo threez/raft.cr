@@ -72,6 +72,8 @@ class Raft::Node
   @config : Config
   @voted_for : String?
   @leader_id : String?
+  # When `@leader_id` last sent something.
+  @leader_contact : Time::Instant?
   @snapshot_buffer : IO::Memory?
   @rtt_monitor : RTTMonitor?
 
@@ -107,6 +109,7 @@ class Raft::Node
     @rpc_inbox = Channel(RPC::Envelope).new(256)
     @running = false
     @stopping = false
+    @stop_from_loop = false
     @stopped = Channel(Nil).new
     @loop_fiber = nil.as(Fiber?)
     @last_contact = Hash(String, Time::Instant).new
@@ -216,9 +219,13 @@ class Raft::Node
   def stop : Nil
     return unless @running
     @running = false
+    # The state machine may call this, but cannot wait for itself. Not even for
+    # room in the inbox, which only the event loop empties.
+    if Fiber.current == @loop_fiber
+      @stop_from_loop = true
+      return
+    end
     request_stop
-    # The state machine may call this, but cannot wait for itself
-    return if Fiber.current == @loop_fiber
     @stopped.receive?
     @error.try { |ex| raise ex }
   end
@@ -375,7 +382,7 @@ class Raft::Node
     spawn(name: "raft-node-#{@id}") do
       @loop_fiber = Fiber.current
       begin
-        until @stopping
+        until @stopping || @stop_from_loop
           process_next(@inbox.receive)
         end
       rescue ex
