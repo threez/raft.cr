@@ -72,6 +72,8 @@ class Raft::Node
   @config : Config
   @voted_for : String?
   @leader_id : String?
+  # When `@leader_id` last sent something.
+  @leader_contact : Time::Instant?
   @snapshot_buffer : IO::Memory?
   @rtt_monitor : RTTMonitor?
 

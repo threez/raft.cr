@@ -142,6 +142,22 @@ describe "Raft failure handling" do
     cluster.stop
   end
 
+  it "does not replace a leader that the majority still hears" do
+    cluster = TestCluster.new(3)
+    cluster.start
+    leader = cluster.wait_for_leader
+    leader.propose("x".to_slice)
+    sleep 100.milliseconds
+    term = leader.metrics.term
+    # Only the link between the leader and one follower is down
+    follower = cluster.nodes.find! { |node| node != leader }
+    Raft::Transport::InMemory.partition(leader.id, follower.id)
+    sleep 1.second
+    leader.role.leader?.should be_true
+    leader.metrics.term.should eq(term)
+    cluster.stop
+  end
+
   it "gives up a proposal after the timeout" do
     cluster = TestCluster.new(3, Raft::Config.new(election_timeout_min: 300, election_timeout_max: 600, heartbeat_interval: 25))
     cluster.start
