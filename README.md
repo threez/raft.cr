@@ -162,7 +162,7 @@ disk any faster.
 dependencies:
   prometheus:
     github: threez/prometheus.cr
-    version: ~> 0.3.0
+    version: ~> 0.5.0
 ```
 
 Then load the collector explicitly:
