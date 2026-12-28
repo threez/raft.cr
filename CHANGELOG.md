@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-28
+
+### Changed
+
+- The Prometheus collector is now tested with `prometheus` 0.4. The development
+  dependency allows all later 0.x versions; the library code did not change.
+
 ## [0.5.1] - 2026-12-27
 
 ### Fixed
